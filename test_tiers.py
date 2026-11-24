@@ -54,7 +54,7 @@ def collector_claude(week, five=None):
     if five is not None:
         windows["five_hour"] = window(five)
     return {"cli": {"command": "agent-usage collector", "version": "dashboard.json"}, "source": "collector",
-            "account": {"email": "a@example.com", "accountsSeen": 4, "pick": "constrained"}, "usage": {"windows": windows}}
+            "account": {"email": "a@example.com", "accountsSeen": 4, "pick": "roomiest"}, "usage": {"windows": windows}}
 
 
 def windows_for(table, providers):
