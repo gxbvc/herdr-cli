@@ -4,6 +4,8 @@ import os
 import json
 from unittest.mock import patch
 import tempfile
+import io
+import subprocess
 
 import importlib.machinery
 import importlib.util
@@ -246,6 +248,104 @@ class RpiStartTest(unittest.TestCase):
     def test_old_dashdash_model_form_still_works(self):
         head, extra = MOD.split_extra(["lane3", "--", "--model", "a/b"])
         self.assertEqual((head, extra), (["lane3"], ["--model", "a/b"]))
+
+
+class AgyKindTest(unittest.TestCase):
+    """agy is a herdr kind: herdr starts it, and --model and other agy flags pass through unchanged."""
+
+    AGY = {"name": "gem", "tab_id": "w0:t3", "pane_id": "w0:p3", "agent": "agy"}
+
+    def start(self, argv):
+        calls = []
+        with patch.object(MOD, "herdr", side_effect=lambda a, timeout=None: calls.append(list(a)) or {}), \
+             patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p3"}), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            out = MOD.cmd_start(argv)
+        return out, calls
+
+    def test_start_agy_uses_herdr_agent_start_not_the_rpi_launcher(self):
+        out, calls = self.start(["gem", "--tab", "w0:t3", "--kind", "agy"])
+        self.assertEqual(calls, [["agent", "start", "gem", "--kind", "agy", "--pane", "w0:p3"]])
+        self.assertEqual(out, {"tab_id": "w0:t3", "name": "gem", "kind": "agy"})
+        self.assertNotIn("agy", MOD.PANE_SEND_KINDS)
+
+    def test_model_flag_passes_through_to_agy(self):
+        _, calls = self.start(["gem", "--tab", "w0:t3", "--kind", "agy", "--model", "gemini-3-pro"])
+        self.assertEqual(calls, [["agent", "start", "gem", "--kind", "agy", "--pane", "w0:p3", "--", "--model", "gemini-3-pro"]])
+
+    def test_other_agy_flags_pass_through_after_dashdash_in_order(self):
+        _, calls = self.start(["gem", "--tab", "w0:t3", "--kind", "agy", "--model", "m1", "--", "--effort", "high", "--mode", "plan"])
+        self.assertEqual(calls[0][-7:], ["--", "--model", "m1", "--effort", "high", "--mode", "plan"])
+
+    def test_spawn_agy_starts_it_in_the_new_tab(self):
+        calls = []
+
+        def fake(args, timeout=None):
+            calls.append(list(args))
+            if args[:2] == ["tab", "create"]:
+                return {"tab": {"tab_id": "w0:t3", "label": "gem"}, "root_pane": {"pane_id": "w0:p3"}}
+            return {}
+
+        with patch.object(MOD, "herdr", side_effect=fake), \
+             patch.object(MOD, "resolve_workspace", return_value={"workspace_id": "w0"}), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            out = MOD.cmd_spawn(["gem", "--workspace", "misc", "--kind", "agy", "--model", "gemini-3-pro"])
+        self.assertEqual(calls[-1], ["agent", "start", "gem", "--kind", "agy", "--pane", "w0:p3", "--", "--model", "gemini-3-pro"])
+        self.assertEqual(out["kind"], "agy")
+
+    def test_busy_pane_is_retried_for_agy(self):
+        attempts = []
+
+        def fake(args, timeout=None):
+            attempts.append(list(args))
+            if len(attempts) < 3:
+                raise MOD.HerdrError("agent_pane_busy", "BUSY")
+            return {}
+
+        with patch.object(MOD, "herdr", side_effect=fake), patch.object(MOD.time, "sleep", return_value=None):
+            MOD.start_on_pane("gem", "agy", "w0:p3")
+        self.assertEqual(len(attempts), 3)
+
+    def test_send_to_agy_uses_agent_prompt_and_allows_wait(self):
+        calls = []
+
+        def fake(args, timeout=None):
+            calls.append(list(args))
+            return {"agents": [self.AGY]} if args[:2] == ["agent", "list"] else {}
+
+        with patch.object(MOD, "herdr", side_effect=fake), \
+             patch.object(MOD, "journal_send", return_value=None), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            MOD.cmd_send(["gem", "--no-prefix", "--wait", "hi"])
+        prompt = [c for c in calls if c[:2] == ["agent", "prompt"]]
+        self.assertEqual(prompt, [["agent", "prompt", "gem", "hi", "--wait"]])
+
+    def test_status_row_shows_agy_kind(self):
+        row = MOD.public_tab(
+            {"workspace_id": "w0", "tab_id": "w0:t3", "label": "gem", "agent_status": "idle"},
+            {"pane_id": "w0:p3", "cwd": "/tmp", "agent": "agy"},
+            {"name": "gem", "agent": "agy", "cwd": "/tmp"},
+        )
+        self.assertEqual(row["kind"], "agy")
+
+    def test_unknown_kind_is_still_refused_with_json_error(self):
+        refusal = subprocess.CompletedProcess([], 2, stdout="", stderr="error: invalid value 'nope' for '--kind <KIND>'")
+        with patch.object(MOD.subprocess, "run", return_value=refusal) as run, \
+             patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p3"}), \
+             patch.object(MOD.time, "sleep", return_value=None), \
+             patch.object(MOD.sys, "stdout", new_callable=io.StringIO) as out:
+            code = MOD.main(["start", "x", "--tab", "w0:t3", "--kind", "nope"])
+        self.assertEqual(code, 1)
+        self.assertEqual(run.call_count, 1)  # a refusal is not retried
+        body = json.loads(out.getvalue())
+        self.assertFalse(body["ok"])
+        self.assertIn("invalid value 'nope'", body["error"])
+
+    def test_help_names_agy_and_its_rules(self):
+        for text in ("agy = the way to use Google's top Gemini models", "Google AI Ultra subscription ($99 level",
+                     "about 5x Pro quota", "prompts are kept, may train, human review",
+                     "personal and\nGXB-internal work only", "Never route the\nsubscription through cliproxy"):
+            self.assertIn(text, MOD.USAGE)
 
 
 class RpiSessionTest(unittest.TestCase):

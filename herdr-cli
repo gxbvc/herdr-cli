@@ -29,7 +29,7 @@ Usage:
   herdr-cli workspaces
   herdr-cli tabs [--workspace ID|label]
   herdr-cli spawn <name> --workspace ID|label [--kind KIND] [--model M] [--cwd PATH] [--label TEXT] [--index N]
-  herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it)
+  herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kind agy: see below)
   herdr-cli send <tab|name> [--no-prefix] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
   herdr-cli read <tab|name> [--lines N] [--source SOURCE]
   herdr-cli wait <tab|name> [--until STATUS] [--timeout MS]
@@ -42,7 +42,14 @@ Usage:
 
 The unit is a tab in a workspace. Prompt text comes from --file, args, or stdin
 and is passed to herdr as one argv element, so leading # and -- are safe.
-Default --kind is pi. spawn always uses --no-focus. A star is a leading star
+Default --kind is pi. Other kinds: rpi (guarded launcher) and agy. Any other kind goes to herdr,
+which refuses the ones it does not know.
+agy = the way to use Google's top Gemini models, on Christian's Google AI Ultra subscription ($99 level,
+about 5x Pro quota). Consumer terms: prompts are kept, may train, human review. agy tabs do personal and
+GXB-internal work only: never client repos, client data, client calls or family health data. Never route the
+subscription through cliproxy. Model and other agy flags pass through: --model M, or after a bare --
+(for example -- --effort high). Run `agy models` to list models.
+spawn always uses --no-focus. A star is a leading star
 emoji on the tab label (pios reads the same prefix). Index 0 is leftmost.
 """
 

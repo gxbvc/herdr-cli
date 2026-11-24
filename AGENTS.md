@@ -13,6 +13,7 @@ herdr-cli workspaces
 herdr-cli tabs --workspace admin
 herdr-cli spawn research --workspace admin --cwd ~/projects/admin [--index 1]
 herdr-cli start research --tab w0:t37 --kind pi
+herdr-cli start gem --tab w0:t37 --kind agy --model MODEL   # agy tab; flags after -- pass through
 cat task.md | herdr-cli send w0:t37 --wait
 # From inside a herdr tab, send and ask start the text with "[<workspace> <tab id> <label>] "
 # (for example "[gov w0:tE Manager] "), so the reader knows the sender. Slash commands
@@ -30,6 +31,8 @@ herdr-cli move-workspace hq --index 0      # 0 = first workspace
 
 herdr-cli status [--workspace acme] [--stale-hours 24] [--questions] [--pretty]
 ```
+
+**agy** = the way to use Google's top Gemini models, on Christian's Google AI Ultra subscription ($99 level, about 5x Pro quota). Consumer terms: prompts are kept, may train, human review. agy tabs do personal and GXB-internal work only: never client repos, client data, client calls or family health data. Never route the subscription through cliproxy. `agy models` lists models. Any kind herdr does not know is refused by herdr and the error comes back as JSON.
 
 Target is a **tab id** (`w0:t37`) or an agent **name**. `--kind` defaults to `pi`. `spawn` creates a tab (`--no-focus`) then starts the agent; `--index` moves it after start.
 
