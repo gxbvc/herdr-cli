@@ -72,7 +72,7 @@ class TierTableTest(unittest.TestCase):
 
     def test_kinds_client_ok_and_secret_guard_follow_the_rules(self):
         for r in MOD.load_tiers()["rows"]:
-            self.assertEqual(r["client_ok"], r["provider"] in ("claude", "fireworks"), r)  # codex waits for card B (Security, Nov 24)
+            self.assertEqual(r["client_ok"], r["provider"] in ("claude", "codex", "fireworks"), r)
             self.assertEqual(r["secret_guard"], r["kind"] in ("pi", "rpi"), r)
             self.assertEqual(r["kind"], {"agy": "agy", "grok": "grok"}.get(r["provider"], "rpi"), r)
 
@@ -414,7 +414,7 @@ class TierFilterTest(TierWorld):
 
     def test_client_repo_folder_counts_too(self):
         out = self.start(["lane", "--tier", "mid"], "wA:t2", cwd=self.projects / "acme-api")
-        self.assertEqual(out["provider"], "claude")  # codex, grok and agy have more quota, but they are not client_ok
+        self.assertEqual(out["provider"], "codex")  # grok and agy have more quota, but they are not client_ok
 
     def test_git_worktree_of_a_client_repo_counts_too(self):
         # worktree central (Nov 24): client worktrees now live in ~/worktrees/REPO/NAME, outside the client folder
@@ -425,7 +425,7 @@ class TierFilterTest(TierWorld):
         wt = self.tmp / "worktrees" / "acme" / "lane"
         git("worktree", "add", "-q", str(wt))
         out = self.start(["lane", "--tier", "mid"], "wT:t1", cwd=wt)
-        self.assertIn(out["provider"], ("claude", "fireworks"))
+        self.assertIn(out["provider"], ("claude", "codex", "fireworks"))
         self.assertIn("git worktree of client project", out["filters"][0])
         for kind in ("agy", "grok"):
             msg = self.refused(self.start, ["lane", "--kind", kind], "wT:t1", cwd=wt)

@@ -2,7 +2,7 @@
 # One row = one provider at one tier. Fields:
 #   model         the model id as the kind takes it (rpi: provider/id from ~/.rpi/agent/models.json; agy and grok: the CLI's id)
 #   kind          rpi (the guarded rpi launcher), agy, or grok
-#   client_ok     true = may run in a client project. Today only Claude and Fireworks (Codex joins when Christian turns its training setting off; Security, Nov 24). When Security's terms table
+#   client_ok     true = may run in a client project. Today Claude, Codex and Fireworks (Codex since its ChatGPT training setting went off, Nov 24; Security card B). When Security's terms table
 #                 clears another provider, change that provider's rows to true (one line each). Nothing else changes.
 #   secret_guard  true = the tool has a secret guard, so it may run lanes that handle secrets. Only pi and rpi kinds
 #                 (agy and the Grok CLI have no guard). The loader refuses a row that breaks this.
@@ -77,7 +77,7 @@ provider = "codex"
 tier = "smart"
 model = "cliproxy-codex/gpt-6-astra"
 kind = "rpi"
-client_ok = false  # Security, Nov 24: Codex is client_ok only after Christian turns 'Improve the model for everyone' off (card B)
+client_ok = true  # ChatGPT 'Improve the model for everyone' OFF since 2026-11-24 16:3x (read back; Security's card B condition)
 secret_guard = true
 
 # Codex mid ("sol"): gpt-6-sol, the models.md Codex workhorse. gpt-6.2-sol is newer in the list, but the docs pin gpt-6-sol.
@@ -86,7 +86,7 @@ provider = "codex"
 tier = "mid"
 model = "cliproxy-codex/gpt-6-sol"
 kind = "rpi"
-client_ok = false  # Security, Nov 24: Codex is client_ok only after Christian turns 'Improve the model for everyone' off (card B)
+client_ok = true  # ChatGPT 'Improve the model for everyone' OFF since 2026-11-24 16:3x (read back; Security's card B condition)
 secret_guard = true
 
 # Codex dumb ("luna"): gpt-6-luna, the models.md Codex cheap pick.
@@ -95,7 +95,7 @@ provider = "codex"
 tier = "dumb"
 model = "cliproxy-codex/gpt-6-luna"
 kind = "rpi"
-client_ok = false  # Security, Nov 24: Codex is client_ok only after Christian turns 'Improve the model for everyone' off (card B)
+client_ok = true  # ChatGPT 'Improve the model for everyone' OFF since 2026-11-24 16:3x (read back; Security's card B condition)
 secret_guard = true
 
 # ---- Gemini through agy (consumer terms: personal and GXB-internal only; no secret guard) ----
