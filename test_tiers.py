@@ -72,7 +72,7 @@ class TierTableTest(unittest.TestCase):
 
     def test_kinds_client_ok_and_secret_guard_follow_the_rules(self):
         for r in MOD.load_tiers()["rows"]:
-            self.assertEqual(r["client_ok"], r["provider"] in ("claude", "codex", "fireworks"), r)
+            self.assertEqual(r["client_ok"], r["provider"] in ("claude", "fireworks"), r)  # codex waits for card B (Security, Nov 24)
             self.assertEqual(r["secret_guard"], r["kind"] in ("pi", "rpi"), r)
             self.assertEqual(r["kind"], {"agy": "agy", "grok": "grok"}.get(r["provider"], "rpi"), r)
 
@@ -414,7 +414,7 @@ class TierFilterTest(TierWorld):
 
     def test_client_repo_folder_counts_too(self):
         out = self.start(["lane", "--tier", "mid"], "wA:t2", cwd=self.projects / "acme-api")
-        self.assertEqual(out["provider"], "codex")  # grok and agy have more quota, but they are not client_ok
+        self.assertEqual(out["provider"], "claude")  # codex, grok and agy have more quota, but they are not client_ok
 
     def test_outside_a_client_project_all_providers_stay(self):
         out = self.start(["lane", "--tier", "mid"], "wT:t1")
