@@ -416,6 +416,21 @@ class TierFilterTest(TierWorld):
         out = self.start(["lane", "--tier", "mid"], "wA:t2", cwd=self.projects / "acme-api")
         self.assertEqual(out["provider"], "claude")  # codex, grok and agy have more quota, but they are not client_ok
 
+    def test_git_worktree_of_a_client_repo_counts_too(self):
+        # worktree central (Nov 24): client worktrees now live in ~/worktrees/REPO/NAME, outside the client folder
+        repo = self.projects / "acme"
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+        git("init", "-q")
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x")
+        wt = self.tmp / "worktrees" / "acme" / "lane"
+        git("worktree", "add", "-q", str(wt))
+        out = self.start(["lane", "--tier", "mid"], "wT:t1", cwd=wt)
+        self.assertIn(out["provider"], ("claude", "fireworks"))
+        self.assertIn("git worktree of client project", out["filters"][0])
+        for kind in ("agy", "grok"):
+            msg = self.refused(self.start, ["lane", "--kind", kind], "wT:t1", cwd=wt)
+            self.assertIn("git worktree of client project", msg)
+
     def test_outside_a_client_project_all_providers_stay(self):
         out = self.start(["lane", "--tier", "mid"], "wT:t1")
         self.assertEqual(out["filters"], [])

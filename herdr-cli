@@ -462,6 +462,11 @@ def check_agy_cwd(cwd, kind="agy"):
     for root in scope["paths"]:
         if path_inside(real, root):
             raise HerdrError(f"{kind} refused: {cwd} is inside a client project ({root}). {KIND_REASON[kind]}", block_code(kind))
+    main = main_worktree(real)
+    if main and main != real:
+        for root in scope["paths"]:
+            if path_inside(main, root):
+                raise HerdrError(f"{kind} refused: {cwd} is a git worktree of client project {root}. {KIND_REASON[kind]}", block_code(kind))
 
 
 def client_workspace_reason(tab_id=None, kind="agy"):
@@ -698,7 +703,29 @@ def client_project(cwd):
     for root in scope["paths"]:
         if path_inside(real, root):
             return True, f"{cwd} is inside a client project"
+    main = main_worktree(real)
+    if main and main != real:
+        for root in scope["paths"]:
+            if path_inside(main, root):
+                return True, f"{cwd} is a git worktree of client project {main}"
     return False, ""
+
+
+def main_worktree(real):
+    """The main checkout of the git repo that holds `real`, or None. A worktree in ~/worktrees/REPO/NAME (or ~/tmp) is
+    outside the client folder, but its main checkout is not (worktree central, Nov 24)."""
+    if not os.path.isdir(real):
+        return None
+    try:
+        out = subprocess.run(["git", "-C", real, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    common = out.stdout.strip()
+    if out.returncode != 0 or not common:
+        return None
+    common = os.path.realpath(common)
+    return os.path.dirname(common) if os.path.basename(common) == ".git" else common
 
 
 def manager_scope():
