@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Tiers (card 6553): the picker, the filters, the tier table, and --kind grok. Run: python3 -m unittest
+Nothing here starts a real agy, grok, codex or rpi session: herdr, start_on_pane and agent-usage-cli are faked.
+Fake names only: this repo is public."""
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+LOADER = importlib.machinery.SourceFileLoader("herdrcli_tiers", str(Path(__file__).with_name("herdr-cli")))
+SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
+MOD = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(MOD)
+
+ORDER = ["codex", "grok", "agy", "claude", "fireworks"]
+
+
+def row(provider, model="m", kind="rpi"):
+    return {"provider": provider, "model": model, "kind": kind}
+
+
+def usage_json(claude=None, codex=None, grok=None, agy=None):
+    """agent-usage-cli's `providers` object. Each argument is None (provider missing) or the numbers to show."""
+    providers = {}
+    if claude is not None:
+        five, week = claude
+        providers["claude"] = {"usage": {"windows": {"five_hour": {"utilization": 100 - five}, "seven_day": {"utilization": 100 - week}}}}
+    if codex is not None:
+        left, mins = codex if isinstance(codex, tuple) else (codex, 10080)
+        providers["codex"] = {"usage": {"rateLimits": {"rateLimits": {
+            "primary": {"usedPercent": 100 - left, "windowDurationMins": mins}, "secondary": None, "rateLimitReachedType": None}}}}
+    if grok is not None:
+        providers["grok"] = {"usage": {"usedPercent": 100 - grok, "remainingPercent": grok}}
+    if agy is not None:
+        five, week = agy
+        providers["agy"] = {"usage": {"windows": {
+            "gemini_five_hour": {"remainingPercent": five}, "gemini_seven_day": {"remainingPercent": week},
+            "claude_and_gpt_five_hour": {"remainingPercent": 1}, "claude_and_gpt_seven_day": {"remainingPercent": 1}}}}
+    return providers
+
+
+def windows_for(table, providers):
+    return {name: MOD.provider_windows(table["providers"][name], providers) for name in table["order"]}
+
+
+class TierTableTest(unittest.TestCase):
+    def test_shipped_table_has_every_provider_and_tier(self):
+        table = MOD.load_tiers()
+        self.assertEqual(table["order"], ORDER)
+        pairs = {(r["provider"], r["tier"]) for r in table["rows"]}
+        self.assertEqual(pairs, {(p, t) for p in ORDER for t in MOD.TIERS})
+
+    def test_kinds_client_ok_and_secret_guard_follow_the_rules(self):
+        for r in MOD.load_tiers()["rows"]:
+            self.assertEqual(r["client_ok"], r["provider"] in ("claude", "codex", "fireworks"), r)
+            self.assertEqual(r["secret_guard"], r["kind"] in ("pi", "rpi"), r)
+            self.assertEqual(r["kind"], {"agy": "agy", "grok": "grok"}.get(r["provider"], "rpi"), r)
+
+    def test_rpi_rows_use_a_provider_slash_id_model(self):
+        for r in MOD.load_tiers()["rows"]:
+            if r["kind"] == "rpi":
+                self.assertRegex(r["model"], r"^cliproxy(-codex|-fireworks)?/[\w.\-]+$")
+
+    def test_every_row_has_a_comment_line_above_it(self):
+        lines = Path(MOD.tiers_path()).read_text().splitlines()
+        for i, line in enumerate(lines):
+            if line.strip() == "[[row]]":
+                self.assertTrue(lines[i - 1].startswith("# "), f"row at line {i + 1} has no comment")
+
+    def write_table(self, text):
+        path = Path(tempfile.mkdtemp()) / "tiers.toml"
+        self.addCleanup(lambda: shutil.rmtree(path.parent, ignore_errors=True))
+        path.write_text(text)
+        return str(path)
+
+    HEAD = ('[settings]\norder = ["agy", "claude"]\n[providers.agy]\nusage = "agy"\n[providers.claude]\nusage = "claude"\n')
+
+    def test_secret_guard_on_a_kind_without_one_is_refused(self):
+        path = self.write_table(self.HEAD + '[[row]]\nprovider="agy"\ntier="smart"\nmodel="x"\nkind="agy"\nclient_ok=false\nsecret_guard=true\n')
+        with self.assertRaises(MOD.HerdrError) as caught:
+            MOD.load_tiers(path)
+        self.assertEqual(caught.exception.code, "TIER_CONFIG")
+        self.assertIn("no secret guard", str(caught.exception))
+
+    def test_missing_field_unknown_tier_and_duplicate_are_refused(self):
+        good = 'provider="agy"\ntier="smart"\nmodel="x"\nkind="agy"\nclient_ok=false\nsecret_guard=false\n'
+        for body in ('provider="agy"\ntier="smart"\n', good.replace('"smart"', '"genius"'), good + "[[row]]\n" + good):
+            with self.assertRaises(MOD.HerdrError):
+                MOD.load_tiers(self.write_table(self.HEAD + "[[row]]\n" + body))
+
+    def test_missing_file_is_refused(self):
+        with self.assertRaises(MOD.HerdrError) as caught:
+            MOD.load_tiers("/nonexistent/tiers.toml")
+        self.assertEqual(caught.exception.code, "TIER_CONFIG")
+
+    def test_table_comes_from_the_env_or_next_to_the_script(self):
+        with patch.dict(MOD.os.environ, {MOD.TIERS_ENV: "/x/y.toml"}):
+            self.assertEqual(MOD.tiers_path(), "/x/y.toml")
+        with patch.dict(MOD.os.environ, {}, clear=True):
+            self.assertEqual(MOD.tiers_path(), str(Path(__file__).with_name("tiers.toml").resolve()))
+
+
+class UsageReadTest(unittest.TestCase):
+    def setUp(self):
+        self.table = MOD.load_tiers()
+
+    def test_each_provider_reads_its_own_windows(self):
+        got = windows_for(self.table, usage_json(claude=(67, 53), codex=92, grok=100, agy=(93, 98)))
+        self.assertEqual(got["claude"], [("5h", 67.0), ("week", 53.0)])
+        self.assertEqual(got["codex"], [("week", 92.0)])
+        self.assertEqual(got["grok"], [("week", 100.0)])
+        self.assertEqual(got["agy"], [("5h", 93.0), ("week", 98.0)])  # Gemini windows, not claude_and_gpt
+        self.assertIsNone(got["fireworks"])
+
+    def test_codex_names_a_five_hour_window_by_its_length(self):
+        got = windows_for(self.table, usage_json(codex=(40, 300)))
+        self.assertEqual(got["codex"], [("5h", 40.0)])
+
+    def test_codex_limit_reached_counts_as_zero_left(self):
+        providers = usage_json(codex=50)
+        providers["codex"]["usage"]["rateLimits"]["rateLimits"]["rateLimitReachedType"] = "primary"
+        self.assertEqual(min(p for _, p in windows_for(self.table, providers)["codex"]), 0.0)
+
+    def test_missing_provider_or_empty_usage_is_no_number(self):
+        got = windows_for(self.table, {"codex": {"usage": {}}, "grok": {}})
+        self.assertTrue(all(v is None for v in got.values()))
+
+    def test_fetch_usage_reads_the_json_and_the_errors(self):
+        out = json.dumps({"ok": True, "data": {"providers": {"grok": {"usage": {}}},
+                                               "errors": [{"provider": "claude", "code": "CLI_FAILED", "message": "Claude CLI command failed"}]}})
+        done = subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+        with patch.object(MOD.subprocess, "run", return_value=done):
+            providers, errors, note = MOD.fetch_usage()
+        self.assertEqual((list(providers), errors, note), (["grok"], {"claude": "Claude CLI command failed"}, None))
+
+    def test_fetch_usage_failure_is_a_note_not_a_crash(self):
+        with patch.object(MOD.subprocess, "run", side_effect=FileNotFoundError("agent-usage-cli")):
+            providers, errors, note = MOD.fetch_usage()
+        self.assertEqual((providers, errors), ({}, {}))
+        self.assertIn("agent-usage-cli gave no data", note)
+        with patch.object(MOD.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="not json", stderr="")):
+            self.assertIn("no data", MOD.fetch_usage()[2])
+
+
+class PickerTest(unittest.TestCase):
+    def setUp(self):
+        self.table = MOD.load_tiers()
+
+    def rank(self, providers, names=ORDER):
+        rows = [row(n) for n in names]
+        return MOD.rank_providers(rows, windows_for(self.table, providers), ORDER, 5)
+
+    def names(self, entries):
+        return [e["provider"] for e in entries]
+
+    def test_most_quota_left_wins(self):
+        entries = self.rank(usage_json(claude=(80, 80), codex=92, grok=60, agy=(93, 98)))
+        # 93 beats codex 92, claude 80, grok 60; fireworks has no number, so it comes last
+        self.assertEqual(self.names(entries), ["agy", "codex", "claude", "grok", "fireworks"])
+
+    def test_tightest_window_is_the_number(self):
+        # agy week is 98 but its 5-hour window is 40: it counts 40 and loses to codex 70
+        entries = self.rank(usage_json(codex=70, agy=(40, 98)), ["codex", "agy"])
+        self.assertEqual(self.names(entries), ["codex", "agy"])
+        self.assertEqual(entries[1]["left"], 40.0)
+
+    def test_tie_goes_by_the_fixed_order(self):
+        entries = self.rank(usage_json(claude=(70, 70), codex=70, grok=70, agy=(70, 70)))
+        self.assertEqual(self.names(entries), ["codex", "grok", "agy", "claude", "fireworks"])
+        # the same tie with the rows given in another order: same result
+        shuffled = self.rank(usage_json(claude=(70, 70), codex=70, grok=70, agy=(70, 70)), ["fireworks", "agy", "claude", "grok", "codex"])
+        self.assertEqual(self.names(shuffled), ["codex", "grok", "agy", "claude", "fireworks"])
+
+    def test_no_usage_data_sits_after_providers_with_a_number(self):
+        entries = self.rank(usage_json(codex=30))  # claude, grok, agy, fireworks have no number
+        self.assertEqual(self.names(entries), ["codex", "grok", "agy", "claude", "fireworks"])
+        self.assertEqual([e["group"] for e in entries], [0, 1, 1, 1, 1])
+
+    def test_fireworks_has_a_fixed_place_after_claude_without_data(self):
+        entries = self.rank({}, ["fireworks", "claude"])
+        self.assertEqual(self.names(entries), ["claude", "fireworks"])
+
+    def test_everything_without_data_uses_the_fixed_order(self):
+        self.assertEqual(self.names(self.rank({})), ORDER)
+
+    def test_a_provider_below_the_floor_goes_behind_ones_without_data(self):
+        entries = self.rank(usage_json(codex=3, grok=2))
+        self.assertEqual(self.names(entries), ["agy", "claude", "fireworks", "codex", "grok"])
+        self.assertEqual([e["group"] for e in entries], [1, 1, 1, 2, 2])  # below the floor: codex 3 before grok 2
+
+    def test_exactly_the_floor_still_counts(self):
+        self.assertEqual(self.rank(usage_json(codex=5), ["codex", "fireworks"])[0]["group"], 0)
+
+    def test_the_why_names_the_numbers_compared(self):
+        providers = usage_json(codex=92, grok=100, agy=(93, 98))
+        entries = self.rank(providers)
+        why = MOD.explain_pick("mid", entries, 5, {"claude": "Claude CLI command failed"})
+        self.assertIn("mid: grok m", why)
+        self.assertIn("100% vs 93% for agy", why)
+        self.assertIn("grok 100% left (week 100%)", why)
+        self.assertIn("agy 93% left (5h 93%, week 98%)", why)
+        self.assertIn("claude no usage data (Claude CLI command failed)", why)
+        self.assertIn("fireworks no usage data", why)
+
+    def test_the_why_says_tie_and_no_data_reasons(self):
+        tie = MOD.explain_pick("smart", self.rank(usage_json(codex=70, grok=70), ["codex", "grok"]), 5)
+        self.assertIn("tied at 70% left with grok; the fixed order puts codex first", tie)
+        nodata = MOD.explain_pick("dumb", self.rank({}, ["claude", "fireworks"]), 5)
+        self.assertIn("no allowed provider has a usage number", nodata)
+
+
+class TierWorld(unittest.TestCase):
+    """A fake herdr with a client manager, Misc, HQ roles and a managers file. Used by the filter and grok tests."""
+
+    SPACES = [{"workspace_id": "wM", "label": "misc"}, {"workspace_id": "wA", "label": "acme"},
+              {"workspace_id": "wH", "label": "hq"}, {"workspace_id": "wT", "label": "tools"}]
+    TABS = {
+        "wM": [("wM:t1", "Misc manager"), ("wM:t2", "some lane")],
+        "wA": [("wA:t1", "Acme manager"), ("wA:t2", "acme lane")],
+        "wH": [("wH:t1", "\u2b50 Overseer"), ("wH:t2", "Gmail"), ("wH:t3", "Poller")],
+        "wT": [("wT:t1", "tools lane"), ("wT:t2", "tools manager")],
+    }
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.projects = self.tmp / "projects"
+        for name in ("acme", "acme-api", "misc", "hq"):
+            (self.projects / name / "app").mkdir(parents=True)
+        (self.tmp / "tools" / "herdr-cli").mkdir(parents=True)
+        self.managers = self.tmp / "managers.yml"
+        self.managers.write_text(
+            "hq:\n  workspace: hq\n  roles:\n"
+            "    overseer: { tab: overseer }\n    gmail: { tab: gmail }\n"
+            "managers:\n"
+            f"  admin:\n    agent: misc\n    workspace: misc\n    cwd: {self.projects}/misc\n"
+            f"  acme:\n    client: true\n    workspace: acme\n    cwd: {self.projects}/acme\n    repos: [acme-api]\n"
+        )
+        self.env = {"HOME": str(self.tmp), "HERDR_CLI_MANAGERS": str(self.managers), "HERDR_CLI_PROJECTS": str(self.projects)}
+        self.calls = []
+
+    def fake_herdr(self, args, timeout=None):
+        self.calls.append(list(args))
+        if args[:2] == ["workspace", "list"]:
+            return {"workspaces": self.SPACES}
+        if args[:2] == ["tab", "get"]:
+            for ws, tabs in self.TABS.items():
+                for tab_id, label in tabs:
+                    if tab_id == args[2]:
+                        return {"tab": {"tab_id": tab_id, "workspace_id": ws, "label": label}}
+            return {"tab": {}}
+        if args[:2] == ["tab", "list"]:
+            return {"tabs": [{"tab_id": t, "label": l} for t, l in self.TABS[args[3]]]}
+        if args[:2] == ["agent", "list"]:
+            return {"agents": list(getattr(self, "agents", []))}
+        if args[:2] == ["pane", "list"]:
+            return {"panes": [{"tab_id": "wX:t1", "pane_id": "p1", "cwd": str(getattr(self, "cwd", self.tmp))}]}
+        if args[:2] == ["tab", "create"]:
+            return {"tab": {"tab_id": "wX:t1", "label": "x"}, "root_pane": {"pane_id": "p1"}}
+        return {}
+
+    def run_cmd(self, fn, argv, cwd, usage=None, env=None, started=None):
+        """Run a command against the fake world. `started` collects (name, kind, extra) of every start_on_pane."""
+        self.cwd = cwd
+        started = [] if started is None else started
+        providers = usage_json(codex=92, grok=100, agy=(93, 98)) if usage is None else usage
+        pane = {"pane_id": "p1", "cwd": str(cwd) if cwd else None}
+        with patch.dict(MOD.os.environ, self.env if env is None else env, clear=True), \
+             patch.object(MOD, "herdr", side_effect=self.fake_herdr), \
+             patch.object(MOD, "pane_for_tab", return_value=pane), \
+             patch.object(MOD, "fetch_usage", return_value=(providers, {"claude": "Claude CLI command failed"}, None)), \
+             patch.object(MOD, "start_on_pane", side_effect=lambda name, kind, pane_id, **kw: started.append((name, kind, kw.get("extra")))), \
+             patch.object(MOD, "journal_send", return_value=None), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            return fn(argv)
+
+    def start(self, argv, tab, cwd=None, **kw):
+        return self.run_cmd(MOD.cmd_start, argv[:1] + ["--tab", tab] + argv[1:], cwd or self.tools, **kw)
+
+    @property
+    def tools(self):
+        return self.tmp / "tools" / "herdr-cli"
+
+    def refused(self, fn, *args, code=None, **kw):
+        with self.assertRaises(MOD.HerdrError) as caught:
+            fn(*args, **kw)
+        if code:
+            self.assertEqual(caught.exception.code, code)
+        return str(caught.exception)
+
+
+class TierStartTest(TierWorld):
+    def test_tier_picks_the_provider_with_most_quota_and_starts_it(self):
+        started = []
+        out = self.start(["lane", "--tier", "mid"], "wT:t1", started=started)
+        self.assertEqual(started, [("lane", "grok", ["--model", "grok-4.6"])])
+        self.assertEqual((out["kind"], out["provider"], out["model"], out["tier"]), ("grok", "grok", "grok-4.6", "mid"))
+        self.assertIn("grok 100% left", out["why"])
+        self.assertIn("codex 92% left", out["why"])
+        self.assertEqual([c["provider"] for c in out["compared"]][:3], ["grok", "agy", "codex"])
+
+    def test_each_tier_uses_its_own_model_row(self):
+        for tier, model in (("smart", "grok-4.7"), ("mid", "grok-4.6"), ("dumb", "grok-4.7-build-fast")):
+            started = []
+            self.start(["lane", "--tier", tier], "wT:t1", started=started)
+            self.assertEqual(started[0][2], ["--model", model])
+
+    def test_rpi_pick_passes_the_provider_slash_model_to_the_guarded_launcher(self):
+        started = []
+        usage = usage_json(codex=95, grok=10, agy=(20, 20))
+        out = self.start(["lane", "--tier", "smart"], "wT:t1", usage=usage, started=started)
+        self.assertEqual(started, [("lane", "rpi", ["--model", "cliproxy-codex/gpt-6-astra"])])
+        self.assertEqual(out["kind"], "rpi")
+
+    def test_agy_pick_runs_agy_with_its_model(self):
+        started = []
+        usage = usage_json(codex=20, grok=10, agy=(99, 99))
+        self.start(["lane", "--tier", "mid"], "wT:t1", usage=usage, started=started)
+        self.assertEqual(started, [("lane", "agy", ["--model", "gemini-4-neon-high"])])
+
+    def test_passthrough_flags_after_dashdash_are_kept_after_the_model(self):
+        started = []
+        self.start(["lane", "--tier", "dumb", "--", "--effort", "low"], "wT:t1", started=started)
+        self.assertEqual(started[0][2], ["--model", "grok-4.7-build-fast", "--effort", "low"])
+
+    def test_missing_usage_data_everywhere_uses_the_fixed_order(self):
+        started = []
+        out = self.start(["lane", "--tier", "smart"], "wT:t1", usage={}, started=started)
+        self.assertEqual(out["provider"], "codex")
+        self.assertIn("no usage data", out["why"])
+
+    def test_tier_with_model_or_kind_is_refused_and_nothing_starts(self):
+        for extra in (["--model", "x/y"], ["--kind", "pi"], ["--kind", "agy", "--model", "m"]):
+            started = []
+            message = self.refused(self.start, ["lane", "--tier", "smart", *extra], "wT:t1", started=started, code="USAGE")
+            self.assertIn("one way to choose", message)
+            self.assertEqual(started, [])
+        self.assertFalse([c for c in self.calls if c[0] == "agent" and c[1] == "start"])
+
+    def test_unknown_tier_is_refused(self):
+        self.refused(self.start, ["lane", "--tier", "genius"], "wT:t1", code="USAGE")
+
+    def test_start_without_tier_is_unchanged(self):
+        started = []
+        out = self.start(["lane", "--kind", "pi", "--model", "a/b"], "wT:t1", started=started)
+        self.assertEqual(started, [("lane", "pi", ["--model", "a/b"])])
+        self.assertEqual(out, {"tab_id": "wT:t1", "name": "lane", "kind": "pi"})
+
+
+class TierFilterTest(TierWorld):
+    def test_client_project_keeps_only_client_ok_providers(self):
+        for tier in MOD.TIERS:
+            started = []
+            out = self.start(["lane", "--tier", tier], "wA:t2", cwd=self.projects / "acme" / "app", started=started)
+            self.assertIn(out["provider"], ("claude", "codex", "fireworks"))
+            self.assertEqual(out["kind"], "rpi")
+            self.assertTrue(all(c["provider"] in ("claude", "codex", "fireworks") for c in out["compared"]))
+            self.assertIn("client project", out["filters"][0])
+
+    def test_client_repo_folder_counts_too(self):
+        out = self.start(["lane", "--tier", "mid"], "wA:t2", cwd=self.projects / "acme-api")
+        self.assertEqual(out["provider"], "codex")  # grok and agy have more quota, but they are not client_ok
+
+    def test_outside_a_client_project_all_providers_stay(self):
+        out = self.start(["lane", "--tier", "mid"], "wT:t1")
+        self.assertEqual(out["filters"], [])
+        self.assertEqual(len(out["compared"]), 5)
+
+    def test_unreadable_managers_file_fails_closed_to_client_ok_and_rpi_only(self):
+        env = dict(self.env, HERDR_CLI_MANAGERS=str(self.tmp / "gone.yml"))
+        out = self.start(["lane", "--tier", "mid"], "wT:t1", env=env)
+        self.assertEqual(out["kind"], "rpi")
+        self.assertEqual(len(out["filters"]), 2)
+
+    def test_unknown_folder_counts_as_a_client_project(self):
+        started = []
+        self.cwd = None
+        with patch.dict(MOD.os.environ, self.env, clear=True), \
+             patch.object(MOD, "herdr", side_effect=self.fake_herdr), \
+             patch.object(MOD, "pane_for_tab", return_value={"pane_id": "p1", "cwd": None}), \
+             patch.object(MOD, "fetch_usage", return_value=(usage_json(grok=100), {}, None)), \
+             patch.object(MOD, "start_on_pane", side_effect=lambda *a, **kw: started.append(a[1])), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            MOD.cmd_start(["lane", "--tab", "wT:t1", "--tier", "mid"])
+        self.assertEqual(started, ["rpi"])
+
+    def test_secrets_flag_keeps_only_rpi_providers(self):
+        for tier in MOD.TIERS:
+            out = self.start(["lane", "--tier", tier, "--secrets"], "wT:t1")
+            self.assertEqual(out["kind"], "rpi")
+            self.assertTrue(all(c["provider"] in ("claude", "codex", "fireworks") for c in out["compared"]))
+            self.assertIn("--secrets", out["filters"][0])
+
+    def test_manager_tab_is_a_secret_lane(self):
+        out = self.start(["misc", "--tier", "mid"], "wM:t1")  # name is a manager agent, and it is the leftmost tab
+        self.assertEqual(out["kind"], "rpi")
+        self.assertIn("secret lane", out["filters"][0])
+
+    def test_leftmost_tab_of_a_manager_workspace_is_a_secret_lane_whatever_its_name(self):
+        out = self.start(["anything", "--tier", "mid"], "wM:t1")
+        self.assertEqual(out["kind"], "rpi")
+        self.assertIn("leftmost", out["filters"][0])
+
+    def test_a_lane_in_a_manager_workspace_is_not(self):
+        out = self.start(["anything", "--tier", "mid"], "wM:t2")
+        self.assertEqual(out["filters"], [])
+        self.assertEqual(out["provider"], "grok")
+
+    def test_every_tab_in_the_hq_workspace_is_a_secret_lane(self):
+        for tab in ("wH:t1", "wH:t2", "wH:t3"):
+            out = self.start(["role", "--tier", "dumb"], tab)
+            self.assertEqual(out["kind"], "rpi", tab)
+
+    def test_hq_role_names_are_secret_lanes_anywhere(self):
+        for name in ("overseer", "gmail", "poller", "security", "intake"):  # managers file roles, and the table's own names
+            self.assertEqual(self.start([name, "--tier", "mid"], "wT:t1")["kind"], "rpi", name)
+
+    def test_label_that_says_manager_is_a_secret_lane(self):
+        self.assertEqual(self.start(["x", "--tier", "mid"], "wT:t2")["kind"], "rpi")
+
+    def test_client_and_secret_together_leave_claude_codex_fireworks(self):
+        out = self.start(["lane", "--tier", "smart", "--secrets"], "wA:t2", cwd=self.projects / "acme")
+        self.assertEqual(len(out["filters"]), 2)
+        self.assertEqual(out["kind"], "rpi")
+
+    def test_no_provider_left_is_refused_with_a_clear_message_and_nothing_starts(self):
+        path = self.tmp / "tiers.toml"
+        path.write_text(
+            '[settings]\norder = ["agy", "claude"]\n[providers.agy]\nusage = "agy"\n[providers.claude]\nusage = "claude"\n'
+            '[[row]]\nprovider="agy"\ntier="smart"\nmodel="x"\nkind="agy"\nclient_ok=false\nsecret_guard=false\n'
+            '[[row]]\nprovider="claude"\ntier="smart"\nmodel="c/x"\nkind="rpi"\nclient_ok=false\nsecret_guard=true\n'
+            '[[row]]\nprovider="agy"\ntier="mid"\nmodel="y"\nkind="agy"\nclient_ok=false\nsecret_guard=false\n')
+        env = dict(self.env, HERDR_CLI_TIERS=str(path))
+        started = []
+        message = self.refused(self.start, ["lane", "--tier", "smart"], "wA:t2", cwd=self.projects / "acme", env=env, started=started,
+                               code="TIER_NO_PROVIDER")
+        self.assertIn("no provider is allowed here", message)
+        self.assertIn("client project", message)
+        message = self.refused(self.start, ["lane", "--tier", "mid", "--secrets"], "wT:t1", env=env, started=started, code="TIER_NO_PROVIDER")
+        self.assertIn("only pi/rpi kinds", message)
+        self.assertEqual(started, [])
+
+    def test_refusal_is_a_json_error_with_exit_1(self):
+        out = io.StringIO()
+        with patch.dict(MOD.os.environ, dict(self.env, HERDR_CLI_TIERS="/nonexistent.toml"), clear=True), \
+             patch.object(MOD, "pane_for_tab", return_value={"pane_id": "p1", "cwd": str(self.tools)}), \
+             patch.object(MOD.sys, "stdout", out):
+            code = MOD.main(["start", "lane", "--tab", "wT:t1", "--tier", "smart"])
+        body = json.loads(out.getvalue())
+        self.assertEqual((code, body["ok"], body["code"]), (1, False, "TIER_CONFIG"))
+
+
+class GrokKindTest(TierWorld):
+    """--kind grok: herdr starts it natively. Same client block as agy; never a secret lane."""
+
+    GROK = {"name": "gk", "tab_id": "wT:t1", "pane_id": "p1", "agent": "grok"}
+
+    def start_grok(self, tab, cwd, extra=(), **kw):
+        return self.start(["gk", "--kind", "grok", *extra], tab, cwd=cwd, **kw)
+
+    def test_grok_start_uses_herdr_agent_start_kind_grok_with_the_model(self):
+        calls = []
+        pane = {"pane_id": "p1", "cwd": str(self.tools)}
+        with patch.dict(MOD.os.environ, self.env, clear=True), \
+             patch.object(MOD, "herdr", side_effect=lambda a, timeout=None: calls.append(list(a)) or self.fake_herdr(a)), \
+             patch.object(MOD, "pane_for_tab", return_value=pane), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            out = MOD.cmd_start(["gk", "--tab", "wT:t1", "--kind", "grok", "--model", "grok-4.6"])
+        starts = [c for c in calls if c[:2] == ["agent", "start"]]
+        self.assertEqual(starts, [["agent", "start", "gk", "--kind", "grok", "--pane", "p1", "--", "--model", "grok-4.6"]])
+        self.assertEqual(out, {"tab_id": "wT:t1", "name": "gk", "kind": "grok"})
+        self.assertNotIn("grok", MOD.PANE_SEND_KINDS)
+
+    def test_grok_start_in_a_client_project_is_refused_and_nothing_starts(self):
+        for cwd in (self.projects / "acme", self.projects / "acme" / "app", self.projects / "acme-api"):
+            started = []
+            message = self.refused(self.start_grok, "wT:t1", cwd, started=started, code="GROK_BLOCK")
+            self.assertIn("client project", message)
+            self.assertIn("grok refused", message)
+            self.assertEqual(started, [])
+
+    def test_grok_start_outside_clients_is_allowed(self):
+        started = []
+        self.start_grok("wT:t1", self.tools, started=started)
+        self.assertEqual(started, [("gk", "grok", [])])
+
+    def test_grok_with_secrets_is_refused(self):
+        started = []
+        message = self.refused(self.start_grok, "wT:t1", self.tools, extra=["--secrets"], started=started, code="GROK_BLOCK")
+        self.assertIn("no secret guard", message)
+        self.assertEqual(started, [])
+
+    def test_grok_on_a_manager_or_hq_tab_is_refused(self):
+        for tab in ("wM:t1", "wA:t1", "wH:t1", "wH:t3", "wT:t2"):
+            started = []
+            self.refused(self.start_grok, tab, self.tools, started=started, code="GROK_BLOCK")
+            self.assertEqual(started, [], tab)
+
+    def test_grok_named_like_a_manager_is_refused(self):
+        self.refused(self.start, ["misc", "--kind", "grok"], "wT:t1", code="GROK_BLOCK")
+
+    def test_grok_start_with_no_managers_file_fails_closed(self):
+        self.refused(self.start_grok, "wT:t1", self.tools, env={"HOME": str(self.tmp)}, code="GROK_BLOCK")
+
+    def test_pi_and_rpi_still_start_in_a_client_project_and_on_manager_tabs(self):
+        for kind in ("pi", "rpi"):
+            started = []
+            self.start(["gk", "--kind", kind], "wA:t1", cwd=self.projects / "acme", started=started)
+            self.assertEqual(started, [("gk", kind, [])])
+
+    def test_agy_with_secrets_is_refused_too(self):
+        self.refused(self.start, ["gem", "--kind", "agy", "--secrets"], "wT:t1", code="AGY_BLOCK")
+
+    # spawn
+
+    def spawn(self, argv, workspace_id, **kw):
+        def fake(args, timeout=None):
+            if args[:2] == ["pane", "list"]:
+                return {"panes": [{"tab_id": "wX:t1", "pane_id": "p1", "cwd": str(self.tools)}]}
+            return self.fake_herdr(args)
+
+        started = []
+        with patch.dict(MOD.os.environ, self.env, clear=True), \
+             patch.object(MOD, "herdr", side_effect=fake), \
+             patch.object(MOD, "resolve_workspace", side_effect=lambda token: next(w for w in self.SPACES if w["label"] == token)), \
+             patch.object(MOD, "start_on_pane", side_effect=lambda name, kind, pane_id, **k: started.append((name, kind, k.get("extra")))), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            out = MOD.cmd_spawn(argv)
+        return out, started
+
+    def test_spawn_grok_with_cwd_in_a_client_project_is_refused_before_a_tab_is_made(self):
+        self.refused(self.spawn, ["gk", "--workspace", "tools", "--kind", "grok", "--cwd", str(self.projects / "acme")], "wT", code="GROK_BLOCK")
+        self.assertFalse([c for c in self.calls if c[:2] == ["tab", "create"]])
+
+    def test_spawn_grok_in_a_client_workspace_is_refused(self):
+        self.refused(self.spawn, ["gk", "--workspace", "acme", "--kind", "grok"], "wA", code="GROK_BLOCK")
+
+    def test_spawn_grok_in_the_hq_workspace_is_refused(self):
+        self.refused(self.spawn, ["gk", "--workspace", "hq", "--kind", "grok", "--cwd", str(self.tools)], "wH", code="GROK_BLOCK")
+
+    def test_spawn_grok_outside_clients_is_allowed(self):
+        out, started = self.spawn(["gk", "--workspace", "tools", "--kind", "grok", "--cwd", str(self.tools)], "wT")
+        self.assertEqual((out["kind"], started), ("grok", [("gk", "grok", [])]))
+
+    # send and ask
+
+    def send(self, fn, sender_tab, sender_ws):
+        self.agents = [self.GROK]
+        env = dict(self.env, HERDR_TAB_ID=sender_tab, HERDR_WORKSPACE_ID=sender_ws)
+        prompts = []
+
+        def fake(args, timeout=None):
+            if args[:2] == ["agent", "prompt"]:
+                prompts.append(list(args))
+            return self.fake_herdr(args)
+
+        with patch.dict(MOD.os.environ, env, clear=True), \
+             patch.object(MOD, "herdr", side_effect=fake), \
+             patch.object(MOD, "journal_send", return_value=None), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            fn(["gk", "--no-prefix", "hello"])
+        return prompts
+
+    def test_send_to_grok_from_a_client_manager_workspace_is_refused_and_nothing_is_sent(self):
+        prompts = []
+        with self.assertRaises(MOD.HerdrError) as caught:
+            prompts = self.send(MOD.cmd_send, "wA:t1", "wA")
+        self.assertEqual(caught.exception.code, "GROK_BLOCK")
+        self.assertIn("client workspace acme", str(caught.exception))
+        self.assertEqual(prompts, [])
+        self.assertFalse([c for c in self.calls if c[:2] == ["agent", "prompt"]])
+
+    def test_ask_to_grok_from_a_client_manager_workspace_is_refused(self):
+        with self.assertRaises(MOD.HerdrError) as caught:
+            self.send(MOD.cmd_ask, "wA:t2", "wA")
+        self.assertEqual(caught.exception.code, "GROK_BLOCK")
+
+    def test_send_to_grok_from_misc_reaches_herdr(self):
+        self.assertEqual(self.send(MOD.cmd_send, "wM:t1", "wM"), [["agent", "prompt", "gk", "hello"]])
+
+    def test_send_to_a_pi_tab_from_a_client_manager_is_unaffected(self):
+        self.agents = [dict(self.GROK, agent="pi")]
+        env = dict(self.env, HERDR_TAB_ID="wA:t1", HERDR_WORKSPACE_ID="wA")
+        with patch.dict(MOD.os.environ, env, clear=True), \
+             patch.object(MOD, "herdr", side_effect=self.fake_herdr), \
+             patch.object(MOD, "journal_send", return_value=None), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            MOD.cmd_send(["gk", "--no-prefix", "hello"])
+        self.assertTrue([c for c in self.calls if c[:2] == ["agent", "prompt"]])
+
+    def test_help_names_tier_and_grok(self):
+        for text in ("--tier smart|mid|dumb", "grok = the Grok CLI", "tiers.toml", "keeps only pi/rpi rows", "TIER_NO_PROVIDER"):
+            self.assertIn(text, MOD.USAGE)
+
+
+if __name__ == "__main__":
+    unittest.main()

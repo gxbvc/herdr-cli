@@ -29,7 +29,8 @@ Usage:
   herdr-cli workspaces
   herdr-cli tabs [--workspace ID|label]
   herdr-cli spawn <name> --workspace ID|label [--kind KIND] [--model M] [--cwd PATH] [--label TEXT] [--index N]
-  herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kind agy: see below)
+  herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kinds agy and grok: see below)
+  herdr-cli start <name> --tab TAB_ID --tier smart|mid|dumb [--secrets] [-- AGENT_FLAGS...]   (picks provider, kind and model by tier: see below)
   herdr-cli send <tab|name> [--no-prefix] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
   herdr-cli read <tab|name> [--lines N] [--source SOURCE]
   herdr-cli wait <tab|name> [--until STATUS] [--timeout MS]
@@ -42,7 +43,7 @@ Usage:
 
 The unit is a tab in a workspace. Prompt text comes from --file, args, or stdin
 and is passed to herdr as one argv element, so leading # and -- are safe.
-Default --kind is pi. Other kinds: rpi (guarded launcher) and agy. Any other kind goes to herdr,
+Default --kind is pi. Other kinds: rpi (guarded launcher), agy and grok. Any other kind goes to herdr,
 which refuses the ones it does not know.
 agy = the way to use Google's top Gemini models, on Christian's Google AI Ultra subscription ($99 level,
 about 5x Pro quota). Consumer terms: prompts are kept, may train, human review. agy tabs do personal and
@@ -52,6 +53,14 @@ subscription through cliproxy. Model and other agy flags pass through: --model M
 Tool block: start/spawn --kind agy refuses in a client project, and send/ask to an agy tab refuses from a client
 manager's workspace. Clients are the managers marked client: true (or private: true) in the managers file
 (HERDR_CLI_MANAGERS, else the path in ~/.config/herdr-cli/managers). No readable list: agy is refused.
+grok = the Grok CLI (herdr starts it natively). Same client block as agy (start/spawn refuse in a client project, send/ask to a grok
+tab refuse from a client manager's workspace), and never a secret lane: it has no secret guard, so start/spawn refuse it with
+--secrets, on a manager or HQ role tab, and in the HQ workspace.
+--tier: tiers.toml (next to this script) has one row per provider and tier. start reads `agent-usage-cli`, and takes the allowed
+provider with the most quota left in its tightest window (5-hour, weekly), at least floor_pct left; ties go by the fixed order in
+the table; providers with no number (Fireworks, pay per token) sit after those with a number. It prints the pick and the numbers
+compared. Filters: a client project (cwd, same test as the agy block) keeps only client_ok rows; --secrets, or a manager or HQ
+role tab, keeps only pi/rpi rows; none left: refused (TIER_NO_PROVIDER). --tier with --kind or --model is refused.
 spawn always uses --no-focus. A star is a leading star
 emoji on the tab label (pios reads the same prefix). Index 0 is leftmost.
 """
@@ -366,8 +375,14 @@ def start_on_pane(name, kind, pane_id, retries=10, delay_ms=500, timeout=None, e
 #   1. start/spawn --kind agy where the folder it would run in is inside a client project;
 #   2. send/ask to an agy tab from a tab whose workspace belongs to a client manager.
 # Fail closed: if the managers file is not set, cannot be read, or marks no client at all, agy is refused.
-AGY_KINDS = ("agy",)
+# Nov 24 (card 6553): the Grok CLI gets the same client block. herdr starts it natively (`herdr agent start --kind grok`),
+# so it takes the generic start path like agy. Error codes: AGY_BLOCK, GROK_BLOCK.
+AGY_KINDS = ("agy", "grok")  # name kept: every kind that takes the client block
 AGY_BLOCK = "AGY_BLOCK"
+KIND_REASON = {
+    "agy": "agy runs on consumer terms (Google may keep and train on what it sees): personal and GXB-internal work only",
+    "grok": "the Grok CLI runs on a consumer subscription with no secret guard: personal and GXB-internal work only",
+}
 MANAGERS_ENV = "HERDR_CLI_MANAGERS"
 PROJECTS_ENV = "HERDR_CLI_PROJECTS"
 
@@ -384,13 +399,17 @@ def managers_file():
     return os.path.expanduser(value) if value else None
 
 
-def client_scope():
+def block_code(kind):
+    return f"{kind.upper()}_BLOCK"
+
+
+def client_scope(kind="agy"):
     """{'workspaces': set of workspace labels, 'paths': [project folders]} of every client manager.
-    Raises HerdrError (AGY_BLOCK) when the list cannot be had."""
+    Raises HerdrError (AGY_BLOCK, or GROK_BLOCK) when the list cannot be had."""
     path = managers_file()
     if not path:
-        raise HerdrError(f"agy refused: no managers file is set ({MANAGERS_ENV} or ~/.config/herdr-cli/managers), "
-                         "so client projects cannot be checked", AGY_BLOCK)
+        raise HerdrError(f"{kind} refused: no managers file is set ({MANAGERS_ENV} or ~/.config/herdr-cli/managers), "
+                         "so client projects cannot be checked", block_code(kind))
     try:
         import yaml
         with open(path, encoding="utf-8") as handle:
@@ -407,11 +426,11 @@ def client_scope():
             for repo in entry.get("repos") or []:
                 paths.append(os.path.realpath(os.path.join(projects, str(repo))))
     except Exception as error:
-        raise HerdrError(f"agy refused: cannot read client projects from {path} ({type(error).__name__}: {error})",
-                         AGY_BLOCK) from error
+        raise HerdrError(f"{kind} refused: cannot read client projects from {path} ({type(error).__name__}: {error})",
+                         block_code(kind)) from error
     if not labels and not paths:
-        raise HerdrError(f"agy refused: {path} marks no client manager (client: true), so client projects cannot be told apart",
-                         AGY_BLOCK)
+        raise HerdrError(f"{kind} refused: {path} marks no client manager (client: true), so client projects cannot be told apart",
+                         block_code(kind))
     return {"workspaces": labels, "paths": paths}
 
 
@@ -433,26 +452,26 @@ def path_inside(path, root):
         probe = parent
 
 
-def check_agy_cwd(cwd):
-    """Refuse an agy start in a client project (or when the folder is unknown)."""
+def check_agy_cwd(cwd, kind="agy"):
+    """Refuse an agy (or grok) start in a client project (or when the folder is unknown)."""
     if not cwd:
-        raise HerdrError("agy refused: cannot tell which folder the tab runs in, so client projects cannot be checked", AGY_BLOCK)
-    scope = client_scope()
+        raise HerdrError(f"{kind} refused: cannot tell which folder the tab runs in, so client projects cannot be checked",
+                         block_code(kind))
+    scope = client_scope(kind)
     real = os.path.realpath(os.path.expanduser(cwd))
     for root in scope["paths"]:
         if path_inside(real, root):
-            raise HerdrError(f"agy refused: {cwd} is inside a client project ({root}). agy runs on consumer terms "
-                             "(Google may keep and train on what it sees): personal and GXB-internal work only", AGY_BLOCK)
+            raise HerdrError(f"{kind} refused: {cwd} is inside a client project ({root}). {KIND_REASON[kind]}", block_code(kind))
 
 
-def check_agy_workspace(workspace):
+def check_agy_workspace(workspace, kind="agy"):
     """spawn without --cwd: the tab opens in the workspace's folder. Refuse a client workspace, and a folder in a client project."""
-    scope = client_scope()
+    scope = client_scope(kind)
     if str(workspace.get("label") or "").strip().lower() in scope["workspaces"]:
-        raise HerdrError(f"agy refused: workspace {workspace.get('label')} belongs to a client manager. agy runs on consumer "
-                         "terms (Google may keep and train on what it sees): personal and GXB-internal work only", AGY_BLOCK)
+        raise HerdrError(f"{kind} refused: workspace {workspace.get('label')} belongs to a client manager. {KIND_REASON[kind]}",
+                         block_code(kind))
     cwds = [pane.get("cwd") for pane in panes_in_workspace(workspace.get("workspace_id")) if pane.get("cwd")]
-    check_agy_cwd(cwds[0] if cwds else None)
+    check_agy_cwd(cwds[0] if cwds else None, kind)
 
 
 def find_agent(target):
@@ -465,26 +484,283 @@ def find_agent(target):
 
 
 def guard_agy_send(target, agent=None):
-    """Refuse a send or ask to an agy tab from a tab that belongs to a client manager. Senders outside herdr
-    (no HERDR_TAB_ID or HERDR_WORKSPACE_ID) and every non-agy target are untouched."""
+    """Refuse a send or ask to an agy or grok tab from a tab that belongs to a client manager. Senders outside herdr
+    (no HERDR_TAB_ID or HERDR_WORKSPACE_ID) and every other target are untouched."""
     agent = agent or find_agent(target)
     if not agent or agent.get("agent") not in AGY_KINDS:
         return
+    kind = agent["agent"]
     tab_id = os.environ.get("HERDR_TAB_ID", "")
     workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or (tab_id.split(":", 1)[0] if ":" in tab_id else "")
     if not tab_id and not workspace_id:
         return
-    scope = client_scope()
+    scope = client_scope(kind)
     try:
         label = next((w.get("label") for w in workspaces() if w.get("workspace_id") == workspace_id), None)
     except Exception:
         label = None
     if label is None:
-        raise HerdrError("agy refused: cannot tell which workspace is sending, so a client manager cannot be ruled out", AGY_BLOCK)
+        raise HerdrError(f"{kind} refused: cannot tell which workspace is sending, so a client manager cannot be ruled out",
+                         block_code(kind))
     mapped = ALIASES.get(str(label).strip().lower(), str(label).strip().lower())
     if mapped in {ALIASES.get(name, name) for name in scope["workspaces"]}:
-        raise HerdrError(f"agy refused: a tab of client workspace {label} must not send to an agy tab. agy runs on consumer "
-                         "terms (Google may keep and train on what it sees): personal and GXB-internal work only", AGY_BLOCK)
+        raise HerdrError(f"{kind} refused: a tab of client workspace {label} must not send to a tab running {kind}. {KIND_REASON[kind]}",
+                         block_code(kind))
+
+
+# ---- Tiers (card 6553): `start NAME --tab T --tier smart|mid|dumb` ----
+# tiers.toml (next to this script) holds one row per provider and tier. The picker keeps the rows the filters allow,
+# reads agent-usage-cli, and takes the provider with the most quota left. All of it is plain code; no LLM.
+TIERS = ("smart", "mid", "dumb")
+TIERS_ENV = "HERDR_CLI_TIERS"
+USAGE_ENV = "HERDR_CLI_USAGE"
+ROW_FIELDS = ("provider", "tier", "model", "kind", "client_ok", "secret_guard")
+ROW_KINDS = ("pi", "rpi", "agy", "grok")
+SECRET_KINDS = ("pi", "rpi")  # the kinds with a secret guard (pi's guard plugin, rpi-guarded)
+
+
+def tiers_path():
+    value = os.environ.get(TIERS_ENV, "").strip()
+    return os.path.expanduser(value) if value else os.path.join(os.path.dirname(os.path.realpath(__file__)), "tiers.toml")
+
+
+def load_tiers(path=None):
+    """The tier table, checked. A bad file is refused (TIER_CONFIG), never half used."""
+    path = path or tiers_path()
+    try:
+        import tomllib
+        with open(path, "rb") as handle:
+            data = tomllib.load(handle)
+    except Exception as error:
+        raise HerdrError(f"cannot read the tier table {path} ({type(error).__name__}: {error})", "TIER_CONFIG") from error
+    settings = data.get("settings") or {}
+    order = [str(name) for name in settings.get("order") or []]
+    providers = data.get("providers") or {}
+    rows = data.get("row") or []
+    seen = set()
+    if not order or not rows or any(name not in providers for name in order):
+        raise HerdrError(f"tier table {path}: needs settings.order, [providers.X] for each name in it, and rows", "TIER_CONFIG")
+    for row in rows:
+        where = f"tier table {path}, row {row.get('provider')}/{row.get('tier')}"
+        if any(field not in row for field in ROW_FIELDS):
+            raise HerdrError(f"{where}: needs {', '.join(ROW_FIELDS)}", "TIER_CONFIG")
+        if row["tier"] not in TIERS or row["kind"] not in ROW_KINDS or row["provider"] not in order:
+            raise HerdrError(f"{where}: unknown tier, kind or provider", "TIER_CONFIG")
+        if not isinstance(row["client_ok"], bool) or not isinstance(row["secret_guard"], bool):
+            raise HerdrError(f"{where}: client_ok and secret_guard must be true or false", "TIER_CONFIG")
+        if row["secret_guard"] and row["kind"] not in SECRET_KINDS:
+            raise HerdrError(f"{where}: secret_guard is true but kind {row['kind']} has no secret guard (only pi and rpi do)",
+                             "TIER_CONFIG")
+        if (row["provider"], row["tier"]) in seen:
+            raise HerdrError(f"{where}: listed twice", "TIER_CONFIG")
+        seen.add((row["provider"], row["tier"]))
+    return {"order": order, "floor": float(settings.get("floor_pct", 5)), "providers": providers, "rows": rows,
+            "secret_names": {str(n).lower() for n in settings.get("secret_names") or []}}
+
+
+def fetch_usage():
+    """(providers, errors, note) from `agent-usage-cli`. Never raises: a failure means no numbers, with a note."""
+    binary = os.environ.get(USAGE_ENV) or "agent-usage-cli"
+    try:
+        done = subprocess.run([binary], capture_output=True, text=True, timeout=90, check=False)
+        data = json.loads(done.stdout)["data"]
+        errors = {e.get("provider"): e.get("message") or e.get("code") for e in data.get("errors") or []}
+        return data.get("providers") or {}, errors, None
+    except Exception as error:
+        return {}, {}, f"agent-usage-cli gave no data ({type(error).__name__}: {error})"
+
+
+def provider_windows(cfg, providers):
+    """[(window, percent left)] for one provider from agent-usage-cli's JSON, or None when it has no number.
+    claude: five_hour + seven_day. codex: primary + secondary, named by their length. grok: the weekly remainingPercent.
+    agy: the Gemini five_hour + seven_day windows (cfg usage_group)."""
+    key = cfg.get("usage")
+    usage = (providers.get(key) or {}).get("usage") if key else None
+    if not isinstance(usage, dict):
+        return None
+    number = (int, float)
+    found = []
+    if key == "claude":
+        for slot, label in (("five_hour", "5h"), ("seven_day", "week")):
+            used = ((usage.get("windows") or {}).get(slot) or {}).get("utilization")
+            if isinstance(used, number):
+                found.append((label, round(100 - used, 1)))
+    elif key == "codex":
+        limits = (usage.get("rateLimits") or {}).get("rateLimits") or {}
+        for slot in ("primary", "secondary"):
+            window = limits.get(slot)
+            if isinstance(window, dict) and isinstance(window.get("usedPercent"), number):
+                mins = window.get("windowDurationMins")
+                label = "5h" if mins == 300 else "week" if mins == 10080 else f"{mins}min" if mins else slot
+                found.append((label, round(100 - window["usedPercent"], 1)))
+        if limits.get("rateLimitReachedType"):
+            found.append(("limit reached", 0.0))
+    elif key == "grok":
+        left = usage.get("remainingPercent")
+        if not isinstance(left, number) and isinstance(usage.get("usedPercent"), number):
+            left = 100 - usage["usedPercent"]
+        if isinstance(left, number):
+            found.append(("week", round(left, 1)))
+    elif key == "agy":
+        group = cfg.get("usage_group") or "gemini"
+        for slot, label in ((f"{group}_five_hour", "5h"), (f"{group}_seven_day", "week")):
+            window = (usage.get("windows") or {}).get(slot) or {}
+            left = window.get("remainingPercent")
+            if not isinstance(left, number) and isinstance(window.get("usedPercent"), number):
+                left = 100 - window["usedPercent"]
+            if isinstance(left, number):
+                found.append((label, round(left, 1)))
+    return found or None
+
+
+def rank_providers(rows, windows, order, floor):
+    """Best first. Group 0: has a number and at least `floor` % left, most left first. Group 1: no number (Fireworks, or
+    a provider whose usage cannot be read), by the fixed order. Group 2: a number below the floor, most left first.
+    Ties inside a group go by the fixed order."""
+    entries = []
+    for row in rows:
+        found = windows.get(row["provider"])
+        left = min(percent for _, percent in found) if found else None
+        group = 1 if left is None else 0 if left >= floor else 2
+        entries.append({"provider": row["provider"], "model": row["model"], "kind": row["kind"], "left": left, "group": group,
+                        "windows": {name: percent for name, percent in found or []}, "order": order.index(row["provider"])})
+    entries.sort(key=lambda e: (e["group"], -(e["left"] or 0), e["order"]))
+    return entries
+
+
+def describe_entry(entry, errors=None):
+    if entry["left"] is None:
+        why = (errors or {}).get(entry["provider"])
+        return f"{entry['provider']} no usage data" + (f" ({why})" if why else "")
+    windows = ", ".join(f"{name} {percent:g}%" for name, percent in entry["windows"].items())
+    return f"{entry['provider']} {entry['left']:g}% left ({windows})" + (" below the floor" if entry["group"] == 2 else "")
+
+
+def explain_pick(tier, entries, floor, errors=None):
+    best = entries[0]
+    head = f"{tier}: {best['provider']} {best['model']}"
+    if len(entries) == 1:
+        reason = "the only provider the filters allow"
+    elif best["group"] == 0:
+        second = entries[1]
+        if second["group"] == 0 and second["left"] == best["left"]:
+            reason = f"tied at {best['left']:g}% left with {second['provider']}; the fixed order puts {best['provider']} first"
+        elif second["group"] == 0:
+            reason = f"most quota left in its tightest window ({best['left']:g}% vs {second['left']:g}% for {second['provider']})"
+        else:
+            reason = "the only allowed provider with a usage number and quota left"
+    elif best["group"] == 1:
+        reason = (f"no allowed provider has a usage number with at least {floor:g}% left; it is first in the fixed order "
+                  "among those without a number")
+    else:
+        reason = f"every allowed provider is below {floor:g}% left; it has the most"
+    return f"{head} ({reason}). Compared: " + "; ".join(describe_entry(e, errors) for e in entries)
+
+
+def client_project(cwd):
+    """(True, reason) when the folder is inside a client project. Fails closed: an unknown folder, or a managers file
+    that cannot be read, counts as a client project (only client_ok providers then)."""
+    if not cwd:
+        return True, "cannot tell which folder the tab runs in"
+    try:
+        scope = client_scope("tier")
+    except HerdrError as error:
+        return True, str(error).replace("tier refused: ", "")
+    real = os.path.realpath(os.path.expanduser(cwd))
+    for root in scope["paths"]:
+        if path_inside(real, root):
+            return True, f"{cwd} is inside a client project"
+    return False, ""
+
+
+def manager_scope():
+    """Manager and HQ role names and workspaces from the managers file. Raises HerdrError when it cannot be read."""
+    path = managers_file()
+    if not path:
+        raise HerdrError(f"no managers file is set ({MANAGERS_ENV} or ~/.config/herdr-cli/managers)", "TIER_BLOCK")
+    try:
+        import yaml
+        with open(path, encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+        names, labels = set(), set()
+        for key, entry in data["managers"].items():
+            names.update({str(key).lower(), str(entry.get("agent") or key).lower()})
+            if entry.get("workspace"):
+                labels.add(str(entry["workspace"]).strip().lower())
+        hq = data.get("hq") or {}
+        for role, spec in (hq.get("roles") or {}).items():
+            names.update({str(role).lower(), str((spec or {}).get("tab") or role).lower()})
+        return {"names": names, "workspaces": labels, "hq_workspace": str(hq.get("workspace") or "hq").strip().lower()}
+    except Exception as error:
+        raise HerdrError(f"cannot read manager tabs from {path} ({type(error).__name__}: {error})", "TIER_BLOCK") from error
+
+
+def tab_facts(tab_id):
+    """{'workspace': label, 'label': tab label without star, 'index': place in its workspace (0 = leftmost) or None}."""
+    tab = tab_info(tab_id)
+    workspace_id = tab.get("workspace_id") or tab_id.split(":", 1)[0]
+    label = next((w.get("label") for w in workspaces() if w.get("workspace_id") == workspace_id), "") or ""
+    tabs = herdr(["tab", "list", "--workspace", workspace_id]).get("tabs") or []
+    index = next((i for i, t in enumerate(tabs) if t.get("tab_id") == tab_id), None)
+    return {"workspace": label, "label": strip_star(tab.get("label") or ""), "index": index}
+
+
+def secret_lane_reason(name, tab_id=None, secrets=False, workspace_label=None, extra_names=()):
+    """Why this lane counts as a secret lane (only pi/rpi kinds may run it), or None. A secret lane is: --secrets; a name
+    that is a manager agent or HQ role (managers file, plus the names in the tier table); a tab in the HQ workspace; the
+    leftmost tab of a manager's workspace (the Manager tab); a label ending in "manager". Fails closed: when the managers
+    file or herdr cannot answer, the lane counts as a secret lane."""
+    if secrets:
+        return "--secrets was passed"
+    try:
+        scope = manager_scope()
+        facts = tab_facts(tab_id) if tab_id else {"workspace": workspace_label or "", "label": "", "index": None}
+    except Exception as error:
+        return f"cannot tell if it is a manager or HQ tab ({error}), so it is treated as a secret lane"
+    lowered = str(name or "").lower()
+    if lowered in scope["names"] or lowered in {n.lower() for n in extra_names}:
+        return f"{name} is a manager or HQ role name"
+    workspace = ALIASES.get(facts["workspace"].strip().lower(), facts["workspace"].strip().lower())
+    if workspace == scope["hq_workspace"]:
+        return "the tab is in the HQ workspace (an HQ role tab)"
+    if workspace in {ALIASES.get(w, w) for w in scope["workspaces"]}:
+        if tab_id and facts["index"] in (0, None):
+            return "the tab is the leftmost (Manager) tab of a manager workspace"
+    if facts["label"].strip().lower().endswith("manager"):
+        return "the tab label says manager"
+    return None
+
+
+def choose_tier(tier, name, tab_id, cwd, secrets):
+    """Pick the provider and model for a tier. Returns {tier, provider, model, kind, why, compared, filters}."""
+    if tier not in TIERS:
+        raise HerdrError(f"--tier must be one of {', '.join(TIERS)}", "USAGE")
+    table = load_tiers()
+    rows = [row for row in table["rows"] if row["tier"] == tier]
+    filters = []
+    in_client, client_why = client_project(cwd)
+    if in_client:
+        rows = [row for row in rows if row["client_ok"]]
+        filters.append(f"client project ({client_why}): only client_ok providers")
+    secret_why = secret_lane_reason(name, tab_id, secrets, extra_names=table["secret_names"])
+    if secret_why:
+        rows = [row for row in rows if row["secret_guard"]]
+        filters.append(f"secret lane ({secret_why}): only pi/rpi kinds")
+    if not rows:
+        raise HerdrError(f"--tier {tier}: no provider is allowed here. " + "; ".join(filters), "TIER_NO_PROVIDER")
+    note = None
+    errors = {}
+    windows = {}
+    if len(rows) > 1:
+        providers, errors, note = fetch_usage()
+        windows = {row["provider"]: provider_windows(table["providers"][row["provider"]], providers) for row in rows}
+    entries = rank_providers(rows, windows, table["order"], table["floor"])
+    why = explain_pick(tier, entries, table["floor"], errors)
+    if note:
+        why += f". Note: {note}"
+    best = entries[0]
+    return {"tier": tier, "provider": best["provider"], "model": best["model"], "kind": best["kind"], "why": why,
+            "compared": [{k: e[k] for k in ("provider", "model", "left", "windows")} for e in entries], "filters": filters}
 
 
 def cmd_workspaces(_args):
@@ -534,9 +810,15 @@ def cmd_spawn(args):
     workspace_id = workspace_row["workspace_id"]
     if kind in AGY_KINDS:
         if cwd:
-            check_agy_cwd(cwd)
+            check_agy_cwd(cwd, kind)
         else:
-            check_agy_workspace(workspace_row)
+            check_agy_workspace(workspace_row, kind)
+        if kind == "grok":
+            reason = secret_lane_reason(name, None, False, workspace_label=workspace_row.get("label"),
+                                        extra_names=load_tiers()["secret_names"])
+            if reason:
+                raise HerdrError(f"grok refused: this is a secret lane ({reason}), and the Grok CLI has no secret guard. "
+                                 "Use a pi or rpi kind", block_code(kind))
     created = herdr(tab_create_argv(workspace_id, cwd=cwd, label=label or name))
     tab = created.get("tab") or {}
     root = created.get("root_pane") or {}
@@ -559,9 +841,24 @@ def cmd_spawn(args):
     })
 
 
+def refuse_no_guard_kind(kind, name, tab_id, secrets):
+    """grok never runs a secret lane (no secret guard, Security). agy refuses an explicit --secrets."""
+    if kind == "agy" and secrets:
+        raise HerdrError("agy refused: --secrets was passed, and agy has no secret guard", block_code(kind))
+    if kind == "grok":
+        reason = secret_lane_reason(name, tab_id, secrets, extra_names=load_tiers()["secret_names"])
+        if reason:
+            raise HerdrError(f"grok refused: this is a secret lane ({reason}), and the Grok CLI has no secret guard. "
+                             "Use a pi or rpi kind", block_code(kind))
+
+
 def cmd_start(args):
     args, kind = take_flag(args, "--kind", True)
     args, tab_id = take_flag(args, "--tab", True)
+    args, tier = take_flag(args, "--tier", True)
+    args, secrets = take_flag(args, "--secrets")
+    if tier and (kind or "--model" in args):
+        raise HerdrError("--tier picks the kind and the model: do not pass --kind or --model with it (one way to choose)", "USAGE")
     args, extra = split_extra(args)
     if not args:
         raise HerdrError("start needs a name", "USAGE")
@@ -569,10 +866,18 @@ def cmd_start(args):
         raise HerdrError("start needs --tab", "USAGE")
     name = args[0]
     pane = pane_for_tab(tab_id)
+    picked = None
+    if tier:
+        picked = choose_tier(tier, name, tab_id, pane.get("cwd"), bool(secrets))
+        kind, extra = picked["kind"], ["--model", picked["model"], *extra]
     if kind in AGY_KINDS:
-        check_agy_cwd(pane.get("cwd"))
+        check_agy_cwd(pane.get("cwd"), kind)
+        refuse_no_guard_kind(kind, name, tab_id, bool(secrets))
     start_on_pane(name, kind or "pi", pane["pane_id"], extra=extra)
-    return emit_ok({"tab_id": tab_id, "name": name, "kind": kind or "pi"})
+    result = {"tab_id": tab_id, "name": name, "kind": kind or "pi"}
+    if picked:
+        result.update({k: picked[k] for k in ("tier", "provider", "model", "why", "compared", "filters")})
+    return emit_ok(result)
 
 
 def sender_id():

@@ -1,0 +1,186 @@
+# herdr-cli tier table (Christian, card 6553). `herdr-cli start NAME --tab T --tier smart|mid|dumb` reads this file.
+# One row = one provider at one tier. Fields:
+#   model         the model id as the kind takes it (rpi: provider/id from ~/.rpi/agent/models.json; agy and grok: the CLI's id)
+#   kind          rpi (the guarded rpi launcher), agy, or grok
+#   client_ok     true = may run in a client project. Today only Claude, Codex and Fireworks. When Security's terms table
+#                 clears another provider, change that provider's rows to true (one line each). Nothing else changes.
+#   secret_guard  true = the tool has a secret guard, so it may run lanes that handle secrets. Only pi and rpi kinds
+#                 (agy and the Grok CLI have no guard). The loader refuses a row that breaks this.
+# Model ids checked 2026-11-24: `rpi --list-models`, `agy models`, `grok models`, ~/dotfiles/docs/models.md.
+
+[settings]
+# Tie break, and the place of providers with no usage number. Lower index wins a tie.
+#  - codex, grok, agy first: their own subscriptions, so they take load off Anthropic (heavily used, models.md).
+#  - claude fourth: its usage is not read by agent-usage-cli on this Mac today (the claude CLI keychain login fails;
+#    the Claude accounts sit behind cliproxy), so it has no number and sits in the "no usage data" group.
+#  - fireworks last: pay per token, no quota to read. It has no number, so it comes after every provider that has a
+#    number and quota left, and before a provider whose quota is nearly gone. It is the paid last resort.
+order = ["codex", "grok", "agy", "claude", "fireworks"]
+# A provider whose tightest window has less than this % left is treated as used up: it is picked only when no
+# provider with quota left (or without a number) is available.
+floor_pct = 5
+# Tab names that always count as a secret lane, on top of every manager agent name and HQ role tab in managers.yml.
+# These are the HQ roles herdr-cli cannot always read from the file (Security, Poller, Ricky's Assistant and the like).
+secret_names = ["overseer", "gxbot", "intake", "imessage", "gmail", "outlook", "printer", "ricky", "security", "poller"]
+
+# How to read each provider's usage from agent-usage-cli. `usage` is the provider key in its JSON ("" = no usage data).
+# Windows read: Claude five_hour + seven_day; Codex primary + secondary (whatever it reports); Grok the weekly
+# remainingPercent; agy `usage_group` five_hour + seven_day. The tightest window (least % left) is the provider's number.
+[providers.claude]
+usage = "claude"
+[providers.codex]
+usage = "codex"
+[providers.grok]
+usage = "grok"
+[providers.agy]
+usage = "agy"
+usage_group = "gemini"   # every agy row here is a Gemini model, so read the Gemini windows, not claude_and_gpt
+[providers.fireworks]
+usage = ""   # pay per token: nothing to read
+
+# ---- Claude through cliproxy (rpi) ----
+
+# Claude smart: Opus 5.5. Fable 5.2 is above it, but models.md keeps Fable for the oracle role (costs more).
+[[row]]
+provider = "claude"
+tier = "smart"
+model = "cliproxy/claude-opus-5-5"
+kind = "rpi"
+client_ok = true
+secret_guard = true
+
+# Claude mid: Sonnet 5.5 (models.md workhorse, 1M context).
+[[row]]
+provider = "claude"
+tier = "mid"
+model = "cliproxy/claude-sonnet-5-5"
+kind = "rpi"
+client_ok = true
+secret_guard = true
+
+# Claude dumb: Haiku 5.5 (in the rpi cliproxy list; pi's list has no Haiku).
+[[row]]
+provider = "claude"
+tier = "dumb"
+model = "cliproxy/claude-haiku-5-5"
+kind = "rpi"
+client_ok = true
+secret_guard = true
+
+# ---- Codex through cliproxy (rpi) ----
+
+# Codex smart ("astra"): gpt-6-astra, the models.md Smart pick for hard judgment.
+[[row]]
+provider = "codex"
+tier = "smart"
+model = "cliproxy-codex/gpt-6-astra"
+kind = "rpi"
+client_ok = true
+secret_guard = true
+
+# Codex mid ("sol"): gpt-6-sol, the models.md Codex workhorse. gpt-6.2-sol is newer in the list, but the docs pin gpt-6-sol.
+[[row]]
+provider = "codex"
+tier = "mid"
+model = "cliproxy-codex/gpt-6-sol"
+kind = "rpi"
+client_ok = true
+secret_guard = true
+
+# Codex dumb ("luna"): gpt-6-luna, the models.md Codex cheap pick.
+[[row]]
+provider = "codex"
+tier = "dumb"
+model = "cliproxy-codex/gpt-6-luna"
+kind = "rpi"
+client_ok = true
+secret_guard = true
+
+# ---- Gemini through agy (consumer terms: personal and GXB-internal only; no secret guard) ----
+
+# agy smart: Gemini 4 Carbon, Google's pick "for your deepest long-horizon projects" (Antigravity blog, Nov 18). High thinking.
+[[row]]
+provider = "agy"
+tier = "smart"
+model = "gemini-4-carbon-high"
+kind = "agy"
+client_ok = false
+secret_guard = false
+
+# agy mid: Gemini 4 Neon, the "sweet spot" (AA index 61 at xhigh, 32% cheaper per task than Carbon at high). High thinking.
+[[row]]
+provider = "agy"
+tier = "mid"
+model = "gemini-4-neon-high"
+kind = "agy"
+client_ok = false
+secret_guard = false
+
+# agy dumb: Gemini 4 Hydrogen, "rapid everyday execution" (the executor Google pairs with Neon). Medium thinking.
+# The older fast model is gemini-3.8-flash-medium; swap it in here if Hydrogen eats quota too fast.
+[[row]]
+provider = "agy"
+tier = "dumb"
+model = "gemini-4-hydrogen-medium"
+kind = "agy"
+client_ok = false
+secret_guard = false
+
+# ---- Grok CLI (no secret guard; consumer subscription) ----
+
+# Grok smart ("heavy"): grok-4.7, the CLI default and its latest frontier model.
+[[row]]
+provider = "grok"
+tier = "smart"
+model = "grok-4.7"
+kind = "grok"
+client_ok = false
+secret_guard = false
+
+# Grok mid: grok-4.6 (the older flagship; models.md used it as the subagent default).
+[[row]]
+provider = "grok"
+tier = "mid"
+model = "grok-4.6"
+kind = "grok"
+client_ok = false
+secret_guard = false
+
+# Grok dumb ("fast"): grok-4.7-build-fast.
+[[row]]
+provider = "grok"
+tier = "dumb"
+model = "grok-4.7-build-fast"
+kind = "grok"
+client_ok = false
+secret_guard = false
+
+# ---- Fireworks through cliproxy (rpi; plain chat completions, zero retention route in models.md) ----
+
+# Fireworks big: Kimi K3. Costs the most per token (models.md: more than everything else together on 2026-11-12),
+# so it is the last resort even among Fireworks rows.
+[[row]]
+provider = "fireworks"
+tier = "smart"
+model = "cliproxy-fireworks/kimi-k3"
+kind = "rpi"
+client_ok = true
+secret_guard = true
+
+# Fireworks mid: GLM 5.3 (full size, same family as the flash model, approved id in models.md).
+[[row]]
+provider = "fireworks"
+tier = "mid"
+model = "cliproxy-fireworks/glm-5p3"
+kind = "rpi"
+client_ok = true
+secret_guard = true
+
+# Fireworks flash: GLM 5.3 Flash (AA 42, $0.15/$0.50; the cheap and private default in models.md).
+[[row]]
+provider = "fireworks"
+tier = "dumb"
+model = "cliproxy-fireworks/glm-5p3-flash"
+kind = "rpi"
+client_ok = true
+secret_guard = true

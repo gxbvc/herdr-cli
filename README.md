@@ -23,4 +23,8 @@ rpi tabs: herdr 0.9.1 cannot `agent prompt` an rpi tab, so `send` types the text
 
 agy tabs: `herdr-cli start NAME --tab T --kind agy [--model M] [-- agy flags]` (also `spawn`). herdr starts agy itself, so `--model` and anything after `--` reach agy unchanged. agy = the way to use Google's top Gemini models, on Christian's Google AI Ultra subscription ($99 level, about 5x Pro quota). Consumer terms: prompts are kept, may train, human review. agy tabs do personal and GXB-internal work only: never client repos, client data, client calls or family health data. Never route the subscription through cliproxy.
 
+grok tabs: `herdr-cli start NAME --tab T --kind grok [--model M]`. herdr starts the Grok CLI itself. It gets the same client block as agy, and it never runs a secret lane (no secret guard).
+
+Tiers: `herdr-cli start NAME --tab T --tier smart|mid|dumb [--secrets]` picks the provider, kind and model from `tiers.toml` by quota left (`agent-usage-cli`). See `AGENTS.md`.
+
 See `AGENTS.md` for the agent-facing cheatsheet.
