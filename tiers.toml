@@ -11,8 +11,10 @@
 [settings]
 # Tie break, and the place of providers with no usage number. Lower index wins a tie.
 #  - codex, grok, agy first: their own subscriptions, so they take load off Anthropic (heavily used, models.md).
-#  - claude fourth: its usage is not read by agent-usage-cli on this Mac today (the claude CLI keychain login fails;
-#    the Claude accounts sit behind cliproxy), so it has no number and sits in the "no usage data" group.
+#  - claude fourth: agent-usage-cli reads Claude from the claude CLI, and when that login fails (as on this Mac, Nov 24)
+#    from the local usage collector (one cliproxy Claude account, the most constrained by default). With a number it
+#    ranks like the others and loses a tie to codex, grok and agy. With no number (collector down) it sits in the
+#    "no usage data" group.
 #  - fireworks last: pay per token, no quota to read. It has no number, so it comes after every provider that has a
 #    number and quota left, and before a provider whose quota is nearly gone. It is the paid last resort.
 order = ["codex", "grok", "agy", "claude", "fireworks"]

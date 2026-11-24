@@ -46,6 +46,17 @@ def usage_json(claude=None, codex=None, grok=None, agy=None):
     return providers
 
 
+def collector_claude(week, five=None):
+    """Claude as agent-usage-cli gives it from the local collector (source collector): the account may have no 5-hour window."""
+    def window(left):
+        return {"utilization": 100 - left, "usedPercent": 100 - left, "remainingPercent": left, "resetsAt": "2026-11-30T07:00:00.000Z"}
+    windows = {"seven_day": window(week)}
+    if five is not None:
+        windows["five_hour"] = window(five)
+    return {"cli": {"command": "agent-usage collector", "version": "dashboard.json"}, "source": "collector",
+            "account": {"email": "a@example.com", "accountsSeen": 4, "pick": "constrained"}, "usage": {"windows": windows}}
+
+
 def windows_for(table, providers):
     return {name: MOD.provider_windows(table["providers"][name], providers) for name in table["order"]}
 
@@ -119,6 +130,18 @@ class UsageReadTest(unittest.TestCase):
         self.assertEqual(got["agy"], [("5h", 93.0), ("week", 98.0)])  # Gemini windows, not claude_and_gpt
         self.assertIsNone(got["fireworks"])
 
+    def test_claude_from_the_collector_reads_the_same_windows(self):
+        both = windows_for(self.table, {"claude": collector_claude(53, five=67)})
+        self.assertEqual(both["claude"], [("5h", 67.0), ("week", 53.0)])
+        week_only = windows_for(self.table, {"claude": collector_claude(76)})
+        self.assertEqual(week_only["claude"], [("week", 76.0)])
+        self.assertEqual(windows_for(self.table, {"claude": collector_claude(0)})["claude"], [("week", 0.0)])
+
+    def test_claude_collector_result_without_windows_is_no_number(self):
+        result = collector_claude(50)
+        result["usage"]["windows"] = {}
+        self.assertIsNone(windows_for(self.table, {"claude": result})["claude"])
+
     def test_codex_names_a_five_hour_window_by_its_length(self):
         got = windows_for(self.table, usage_json(codex=(40, 300)))
         self.assertEqual(got["codex"], [("5h", 40.0)])
@@ -177,6 +200,19 @@ class PickerTest(unittest.TestCase):
         # the same tie with the rows given in another order: same result
         shuffled = self.rank(usage_json(claude=(70, 70), codex=70, grok=70, agy=(70, 70)), ["fireworks", "agy", "claude", "grok", "codex"])
         self.assertEqual(self.names(shuffled), ["codex", "grok", "agy", "claude", "fireworks"])
+
+    def test_claude_with_a_collector_number_keeps_its_place_in_a_tie(self):
+        providers = usage_json(codex=70, grok=70, agy=(70, 70))
+        providers["claude"] = collector_claude(70)
+        self.assertEqual(self.names(self.rank(providers)), ["codex", "grok", "agy", "claude", "fireworks"])
+        self.assertEqual([e["group"] for e in self.rank(providers)], [0, 0, 0, 0, 1])
+
+    def test_claude_with_a_collector_number_wins_or_loses_on_the_number(self):
+        providers = usage_json(codex=70, grok=60, agy=(65, 65))
+        providers["claude"] = collector_claude(76)
+        self.assertEqual(self.names(self.rank(providers)), ["claude", "codex", "agy", "grok", "fireworks"])
+        providers["claude"] = collector_claude(0)  # used up: behind fireworks, which has no number
+        self.assertEqual(self.names(self.rank(providers)), ["codex", "agy", "grok", "fireworks", "claude"])
 
     def test_no_usage_data_sits_after_providers_with_a_number(self):
         entries = self.rank(usage_json(codex=30))  # claude, grok, agy, fireworks have no number
@@ -318,6 +354,15 @@ class TierStartTest(TierWorld):
         out = self.start(["lane", "--tier", "smart"], "wT:t1", usage=usage, started=started)
         self.assertEqual(started, [("lane", "rpi", ["--model", "cliproxy-codex/gpt-6-astra"])])
         self.assertEqual(out["kind"], "rpi")
+
+    def test_start_tier_sees_claudes_collector_number(self):
+        started = []
+        usage = usage_json(codex=70, grok=60, agy=(65, 65))
+        usage["claude"] = collector_claude(76)
+        out = self.start(["lane", "--tier", "mid"], "wT:t1", usage=usage, started=started)
+        self.assertEqual(started, [("lane", "rpi", ["--model", "cliproxy/claude-sonnet-5-5"])])
+        self.assertIn("claude 76% left (week 76%)", out["why"])
+        self.assertNotIn("claude no usage data", out["why"])
 
     def test_agy_pick_runs_agy_with_its_model(self):
         started = []
