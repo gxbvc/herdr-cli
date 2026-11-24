@@ -391,6 +391,32 @@ class TierFilterTest(TierWorld):
             MOD.cmd_start(["lane", "--tab", "wT:t1", "--tier", "mid"])
         self.assertEqual(started, ["rpi"])
 
+    def test_client_workspace_counts_even_outside_a_client_folder(self):
+        # TriGate, Nov 24: --tier dumb in the client workspace picked grok because the folder was not a client folder
+        out = self.start(["lane", "--tier", "dumb"], "wA:t2", cwd=self.tools)
+        self.assertIn(out["provider"], ("claude", "codex", "fireworks"))
+        self.assertIn("client workspace acme", out["filters"][0])
+
+    def test_caller_in_a_client_workspace_counts_too(self):
+        env = dict(self.env, HERDR_WORKSPACE_ID="wA", HERDR_TAB_ID="wA:t1")
+        out = self.start(["lane", "--tier", "mid"], "wT:t1", env=env)
+        self.assertIn(out["provider"], ("claude", "codex", "fireworks"))
+        self.assertIn("the caller is in client workspace acme", out["filters"][0])
+
+    def test_non_client_caller_and_tab_keep_all_providers(self):
+        env = dict(self.env, HERDR_WORKSPACE_ID="wM", HERDR_TAB_ID="wM:t2")
+        out = self.start(["lane", "--tier", "mid"], "wT:t1", env=env)
+        self.assertEqual(out["filters"], [])
+
+    def test_agy_start_in_a_client_workspace_refused_even_outside_a_client_folder(self):
+        msg = self.refused(self.start, ["lane", "--kind", "agy"], "wA:t2", cwd=self.tools, code="AGY_BLOCK")
+        self.assertIn("client workspace acme", msg)
+
+    def test_grok_start_from_a_client_workspace_caller_refused(self):
+        env = dict(self.env, HERDR_WORKSPACE_ID="wA", HERDR_TAB_ID="wA:t1")
+        msg = self.refused(self.start, ["lane", "--kind", "grok"], "wT:t1", env=env)
+        self.assertIn("client workspace acme", msg)
+
     def test_secrets_flag_keeps_only_rpi_providers(self):
         for tier in MOD.TIERS:
             out = self.start(["lane", "--tier", tier, "--secrets"], "wT:t1")

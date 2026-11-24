@@ -259,6 +259,9 @@ class AgyKindTest(unittest.TestCase):
         # The agy block has its own tests below (AgyBlockTest); here it sees no client and no herdr sender.
         env = patch.dict(MOD.os.environ, {}, clear=True)
         scope = patch.object(MOD, "client_scope", return_value={"workspaces": set(), "paths": ["/nonexistent-client"]})
+        spaces = patch.object(MOD, "workspaces", return_value=[{"workspace_id": "w0", "label": "scratch"}])
+        spaces.start()
+        self.addCleanup(spaces.stop)
         env.start()
         scope.start()
         self.addCleanup(env.stop)
@@ -364,7 +367,8 @@ class AgyBlockTest(unittest.TestCase):
     AGY = {"name": "gem", "tab_id": "w0:t3", "pane_id": "w0:p3", "agent": "agy"}
     PI = {"name": "lane", "tab_id": "w0:t4", "pane_id": "w0:p4", "agent": "pi"}
     SPACES = [{"workspace_id": "wM", "label": "misc"}, {"workspace_id": "wA", "label": "acme"},
-              {"workspace_id": "wF", "label": "Family"}, {"workspace_id": "wT", "label": "tools"}]
+              {"workspace_id": "wF", "label": "Family"}, {"workspace_id": "wT", "label": "tools"},
+              {"workspace_id": "w0", "label": "scratch"}]
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()

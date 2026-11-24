@@ -464,6 +464,34 @@ def check_agy_cwd(cwd, kind="agy"):
             raise HerdrError(f"{kind} refused: {cwd} is inside a client project ({root}). {KIND_REASON[kind]}", block_code(kind))
 
 
+def client_workspace_reason(tab_id=None, kind="agy"):
+    """Why this start counts as client work by WORKSPACE (TriGate's tier pick, Nov 24: the folder alone missed it), or None.
+    Client = the target tab's workspace, or the calling tab's workspace ($HERDR_WORKSPACE_ID), belongs to a client manager.
+    Fails closed: a target tab whose workspace cannot be read counts as client work. A caller outside herdr is skipped."""
+    scope = client_scope(kind)
+    client_labels = {ALIASES.get(w, w) for w in scope["workspaces"]}
+    try:
+        rows = workspaces()
+    except Exception:
+        return "cannot read herdr workspaces, so a client workspace cannot be ruled out"
+    labels = {w.get("workspace_id"): str(w.get("label") or "").strip().lower() for w in rows}
+    checks = []
+    if tab_id:
+        target_ws = tab_id.split(":", 1)[0] if ":" in tab_id else ""
+        if target_ws not in labels:
+            return f"cannot tell which workspace tab {tab_id} is in"
+        checks.append(("the tab", labels[target_ws]))
+    caller = os.environ.get("HERDR_WORKSPACE_ID") or ""
+    if caller:
+        if caller not in labels:
+            return "cannot tell which workspace the caller is in"
+        checks.append(("the caller", labels[caller]))
+    for who, label in checks:
+        if ALIASES.get(label, label) in client_labels:
+            return f"{who} is in client workspace {label}"
+    return None
+
+
 def check_agy_workspace(workspace, kind="agy"):
     """spawn without --cwd: the tab opens in the workspace's folder. Refuse a client workspace, and a folder in a client project."""
     scope = client_scope(kind)
@@ -739,6 +767,13 @@ def choose_tier(tier, name, tab_id, cwd, secrets):
     rows = [row for row in table["rows"] if row["tier"] == tier]
     filters = []
     in_client, client_why = client_project(cwd)
+    if not in_client:
+        try:
+            ws_why = client_workspace_reason(tab_id, "tier")
+        except HerdrError as error:
+            ws_why = str(error).replace("tier refused: ", "")
+        if ws_why:
+            in_client, client_why = True, ws_why
     if in_client:
         rows = [row for row in rows if row["client_ok"]]
         filters.append(f"client project ({client_why}): only client_ok providers")
@@ -872,6 +907,9 @@ def cmd_start(args):
         kind, extra = picked["kind"], ["--model", picked["model"], *extra]
     if kind in AGY_KINDS:
         check_agy_cwd(pane.get("cwd"), kind)
+        ws_why = client_workspace_reason(tab_id, kind)
+        if ws_why:
+            raise HerdrError(f"{kind} refused: {ws_why}. {KIND_REASON[kind]}", block_code(kind))
         refuse_no_guard_kind(kind, name, tab_id, bool(secrets))
     start_on_pane(name, kind or "pi", pane["pane_id"], extra=extra)
     result = {"tab_id": tab_id, "name": name, "kind": kind or "pi"}
