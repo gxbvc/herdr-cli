@@ -49,6 +49,9 @@ about 5x Pro quota). Consumer terms: prompts are kept, may train, human review. 
 GXB-internal work only: never client repos, client data, client calls or family health data. Never route the
 subscription through cliproxy. Model and other agy flags pass through: --model M, or after a bare --
 (for example -- --effort high). Run `agy models` to list models.
+Tool block: start/spawn --kind agy refuses in a client project, and send/ask to an agy tab refuses from a client
+manager's workspace. Clients are the managers marked client: true (or private: true) in the managers file
+(HERDR_CLI_MANAGERS, else the path in ~/.config/herdr-cli/managers). No readable list: agy is refused.
 spawn always uses --no-focus. A star is a leading star
 emoji on the tab label (pios reads the same prefix). Index 0 is leftmost.
 """
@@ -357,6 +360,133 @@ def start_on_pane(name, kind, pane_id, retries=10, delay_ms=500, timeout=None, e
     raise last
 
 
+# agy block (Security, Nov 24). agy runs on consumer terms (Google may keep and train on what it sees), so it
+# is for personal and GXB-internal work only. Two refusals, both read the client list from the managers file
+# (a manager entry with `client: true`, or `private: true`; never a list kept in this repo):
+#   1. start/spawn --kind agy where the folder it would run in is inside a client project;
+#   2. send/ask to an agy tab from a tab whose workspace belongs to a client manager.
+# Fail closed: if the managers file is not set, cannot be read, or marks no client at all, agy is refused.
+AGY_KINDS = ("agy",)
+AGY_BLOCK = "AGY_BLOCK"
+MANAGERS_ENV = "HERDR_CLI_MANAGERS"
+PROJECTS_ENV = "HERDR_CLI_PROJECTS"
+
+
+def managers_file():
+    """The managers file: HERDR_CLI_MANAGERS, else the one-line file ~/.config/herdr-cli/managers (a path; ~ ok)."""
+    value = os.environ.get(MANAGERS_ENV, "").strip()
+    if not value:
+        try:
+            with open(os.path.expanduser("~/.config/herdr-cli/managers"), encoding="utf-8") as handle:
+                value = handle.read().strip()
+        except OSError:
+            return None
+    return os.path.expanduser(value) if value else None
+
+
+def client_scope():
+    """{'workspaces': set of workspace labels, 'paths': [project folders]} of every client manager.
+    Raises HerdrError (AGY_BLOCK) when the list cannot be had."""
+    path = managers_file()
+    if not path:
+        raise HerdrError(f"agy refused: no managers file is set ({MANAGERS_ENV} or ~/.config/herdr-cli/managers), "
+                         "so client projects cannot be checked", AGY_BLOCK)
+    try:
+        import yaml
+        with open(path, encoding="utf-8") as handle:
+            entries = yaml.safe_load(handle)["managers"]
+        projects = os.path.expanduser(os.environ.get(PROJECTS_ENV) or "~/projects")
+        labels, paths = set(), []
+        for entry in entries.values():
+            if not (entry.get("client") is True or entry.get("private") is True):
+                continue
+            if entry.get("workspace"):
+                labels.add(str(entry["workspace"]).strip().lower())
+            if entry.get("cwd"):
+                paths.append(os.path.realpath(os.path.expanduser(entry["cwd"])))
+            for repo in entry.get("repos") or []:
+                paths.append(os.path.realpath(os.path.join(projects, str(repo))))
+    except Exception as error:
+        raise HerdrError(f"agy refused: cannot read client projects from {path} ({type(error).__name__}: {error})",
+                         AGY_BLOCK) from error
+    if not labels and not paths:
+        raise HerdrError(f"agy refused: {path} marks no client manager (client: true), so client projects cannot be told apart",
+                         AGY_BLOCK)
+    return {"workspaces": labels, "paths": paths}
+
+
+def path_inside(path, root):
+    """True when path is root or below it. Symlinks are resolved; samefile also catches a different letter case."""
+    real, base = os.path.realpath(path), os.path.realpath(root)
+    if real == base or real.startswith(base.rstrip(os.sep) + os.sep):
+        return True
+    probe = real
+    while True:
+        try:
+            if os.path.exists(probe) and os.path.exists(base) and os.path.samefile(probe, base):
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return False
+        probe = parent
+
+
+def check_agy_cwd(cwd):
+    """Refuse an agy start in a client project (or when the folder is unknown)."""
+    if not cwd:
+        raise HerdrError("agy refused: cannot tell which folder the tab runs in, so client projects cannot be checked", AGY_BLOCK)
+    scope = client_scope()
+    real = os.path.realpath(os.path.expanduser(cwd))
+    for root in scope["paths"]:
+        if path_inside(real, root):
+            raise HerdrError(f"agy refused: {cwd} is inside a client project ({root}). agy runs on consumer terms "
+                             "(Google may keep and train on what it sees): personal and GXB-internal work only", AGY_BLOCK)
+
+
+def check_agy_workspace(workspace):
+    """spawn without --cwd: the tab opens in the workspace's folder. Refuse a client workspace, and a folder in a client project."""
+    scope = client_scope()
+    if str(workspace.get("label") or "").strip().lower() in scope["workspaces"]:
+        raise HerdrError(f"agy refused: workspace {workspace.get('label')} belongs to a client manager. agy runs on consumer "
+                         "terms (Google may keep and train on what it sees): personal and GXB-internal work only", AGY_BLOCK)
+    cwds = [pane.get("cwd") for pane in panes_in_workspace(workspace.get("workspace_id")) if pane.get("cwd")]
+    check_agy_cwd(cwds[0] if cwds else None)
+
+
+def find_agent(target):
+    """The agent row for a name, tab id or pane id, or None."""
+    for candidate in (target, ALIASES.get(target)):
+        for agent in agents():
+            if candidate and candidate in (agent.get("name"), agent.get("tab_id"), agent.get("pane_id")):
+                return agent
+    return None
+
+
+def guard_agy_send(target, agent=None):
+    """Refuse a send or ask to an agy tab from a tab that belongs to a client manager. Senders outside herdr
+    (no HERDR_TAB_ID or HERDR_WORKSPACE_ID) and every non-agy target are untouched."""
+    agent = agent or find_agent(target)
+    if not agent or agent.get("agent") not in AGY_KINDS:
+        return
+    tab_id = os.environ.get("HERDR_TAB_ID", "")
+    workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or (tab_id.split(":", 1)[0] if ":" in tab_id else "")
+    if not tab_id and not workspace_id:
+        return
+    scope = client_scope()
+    try:
+        label = next((w.get("label") for w in workspaces() if w.get("workspace_id") == workspace_id), None)
+    except Exception:
+        label = None
+    if label is None:
+        raise HerdrError("agy refused: cannot tell which workspace is sending, so a client manager cannot be ruled out", AGY_BLOCK)
+    mapped = ALIASES.get(str(label).strip().lower(), str(label).strip().lower())
+    if mapped in {ALIASES.get(name, name) for name in scope["workspaces"]}:
+        raise HerdrError(f"agy refused: a tab of client workspace {label} must not send to an agy tab. agy runs on consumer "
+                         "terms (Google may keep and train on what it sees): personal and GXB-internal work only", AGY_BLOCK)
+
+
 def cmd_workspaces(_args):
     rows = [
         {
@@ -400,7 +530,13 @@ def cmd_spawn(args):
         raise HerdrError("spawn needs --workspace", "USAGE")
     name = args[0]
     kind = kind or "pi"
-    workspace_id = resolve_workspace(workspace)["workspace_id"]
+    workspace_row = resolve_workspace(workspace)
+    workspace_id = workspace_row["workspace_id"]
+    if kind in AGY_KINDS:
+        if cwd:
+            check_agy_cwd(cwd)
+        else:
+            check_agy_workspace(workspace_row)
     created = herdr(tab_create_argv(workspace_id, cwd=cwd, label=label or name))
     tab = created.get("tab") or {}
     root = created.get("root_pane") or {}
@@ -432,8 +568,10 @@ def cmd_start(args):
     if not tab_id:
         raise HerdrError("start needs --tab", "USAGE")
     name = args[0]
-    pane_id = pane_for_tab(tab_id)["pane_id"]
-    start_on_pane(name, kind or "pi", pane_id, extra=extra)
+    pane = pane_for_tab(tab_id)
+    if kind in AGY_KINDS:
+        check_agy_cwd(pane.get("cwd"))
+    start_on_pane(name, kind or "pi", pane["pane_id"], extra=extra)
     return emit_ok({"tab_id": tab_id, "name": name, "kind": kind or "pi"})
 
 
@@ -530,6 +668,7 @@ def cmd_send(args):
     if not skip:
         text = sender_prefix(text) + text
     agent = target_agent(target)
+    guard_agy_send(target, agent)
     if agent and agent.get("agent") in PANE_SEND_KINDS:
         if wait or until:
             raise HerdrError(f"--wait/--until are not supported for kind {agent.get('agent')}", "USAGE")
@@ -590,6 +729,7 @@ def cmd_ask(args):
         raise HerdrError("prompt text is empty", "USAGE")
     if not skip:
         text = sender_prefix(text) + text
+    guard_agy_send(target)
     resolved = resolve_target(target)
     statuses = until or ["idle", "done", "blocked"]
     send_payload = herdr(prompt_argv(resolved, text, wait=True, timeout=timeout, until=statuses))

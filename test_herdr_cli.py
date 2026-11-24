@@ -255,10 +255,19 @@ class AgyKindTest(unittest.TestCase):
 
     AGY = {"name": "gem", "tab_id": "w0:t3", "pane_id": "w0:p3", "agent": "agy"}
 
+    def setUp(self):
+        # The agy block has its own tests below (AgyBlockTest); here it sees no client and no herdr sender.
+        env = patch.dict(MOD.os.environ, {}, clear=True)
+        scope = patch.object(MOD, "client_scope", return_value={"workspaces": set(), "paths": ["/nonexistent-client"]})
+        env.start()
+        scope.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(scope.stop)
+
     def start(self, argv):
         calls = []
         with patch.object(MOD, "herdr", side_effect=lambda a, timeout=None: calls.append(list(a)) or {}), \
-             patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p3"}), \
+             patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p3", "cwd": "/tmp/ok"}), \
              patch.object(MOD, "emit_ok", side_effect=lambda data: data):
             out = MOD.cmd_start(argv)
         return out, calls
@@ -289,7 +298,7 @@ class AgyKindTest(unittest.TestCase):
         with patch.object(MOD, "herdr", side_effect=fake), \
              patch.object(MOD, "resolve_workspace", return_value={"workspace_id": "w0"}), \
              patch.object(MOD, "emit_ok", side_effect=lambda data: data):
-            out = MOD.cmd_spawn(["gem", "--workspace", "misc", "--kind", "agy", "--model", "gemini-3-pro"])
+            out = MOD.cmd_spawn(["gem", "--workspace", "misc", "--kind", "agy", "--cwd", "/tmp/ok", "--model", "gemini-3-pro"])
         self.assertEqual(calls[-1], ["agent", "start", "gem", "--kind", "agy", "--pane", "w0:p3", "--", "--model", "gemini-3-pro"])
         self.assertEqual(out["kind"], "agy")
 
@@ -346,6 +355,245 @@ class AgyKindTest(unittest.TestCase):
                      "about 5x Pro quota", "prompts are kept, may train, human review",
                      "personal and\nGXB-internal work only", "Never route the\nsubscription through cliproxy"):
             self.assertIn(text, MOD.USAGE)
+
+
+class AgyBlockTest(unittest.TestCase):
+    """Security, Nov 24: no agy start in a client project, no send to an agy tab from a client manager's tab.
+    Fake names only: this repo is public."""
+
+    AGY = {"name": "gem", "tab_id": "w0:t3", "pane_id": "w0:p3", "agent": "agy"}
+    PI = {"name": "lane", "tab_id": "w0:t4", "pane_id": "w0:p4", "agent": "pi"}
+    SPACES = [{"workspace_id": "wM", "label": "misc"}, {"workspace_id": "wA", "label": "acme"},
+              {"workspace_id": "wF", "label": "Family"}, {"workspace_id": "wT", "label": "tools"}]
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.projects = self.tmp / "projects"
+        for name in ("acme", "acme-api", "family", "misc", "hq"):
+            (self.projects / name).mkdir(parents=True)
+        (self.projects / "acme" / "app" / "models").mkdir(parents=True)
+        self.tools = self.tmp / "tools"
+        (self.tools / "herdr-cli").mkdir(parents=True)
+        self.link = self.tmp / "shortcut"
+        self.link.symlink_to(self.projects / "acme")
+        self.managers = self.tmp / "managers.yml"
+        self.managers.write_text(
+            "managers:\n"
+            f"  admin:\n    workspace: misc\n    cwd: {self.projects}/misc\n"
+            f"  hq:\n    workspace: hq\n    cwd: {self.projects}/hq\n"
+            f"  acme:\n    client: true\n    workspace: acme\n    cwd: {self.projects}/acme\n    repos: [acme-api]\n"
+            f"  family:\n    private: true\n    workspace: Family\n    cwd: {self.projects}/family\n"
+        )
+        self.env = {"HOME": str(self.tmp), "HERDR_CLI_MANAGERS": str(self.managers), "HERDR_CLI_PROJECTS": str(self.projects)}
+
+    def run_cmd(self, fn, argv, env=None, cwd=None, agents=(), calls=None):
+        calls = [] if calls is None else calls
+
+        def fake(args, timeout=None):
+            calls.append(list(args))
+            if args[:2] == ["agent", "list"]:
+                return {"agents": list(agents)}
+            if args[:2] == ["workspace", "list"]:
+                return {"workspaces": self.SPACES}
+            if args[:2] == ["pane", "list"]:
+                return {"panes": [{"tab_id": "w0:t3", "pane_id": "w0:p3", "cwd": str(cwd)}] if cwd else []}
+            if args[:2] == ["tab", "create"]:
+                return {"tab": {"tab_id": "w0:t3", "label": "gem"}, "root_pane": {"pane_id": "w0:p3"}}
+            return {}
+
+        pane = {"pane_id": "w0:p3", "cwd": str(cwd) if cwd else None}
+        with patch.dict(MOD.os.environ, self.env if env is None else env, clear=True), \
+             patch.object(MOD, "herdr", side_effect=fake), \
+             patch.object(MOD, "pane_for_tab", return_value=pane), \
+             patch.object(MOD, "journal_send", return_value=None), \
+             patch.object(MOD, "start_rpi_on_pane", return_value={}), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            return fn(argv)
+
+    def start_agy(self, cwd, **kw):
+        return self.run_cmd(MOD.cmd_start, ["gem", "--tab", "w0:t3", "--kind", "agy"], cwd=cwd, **kw)
+
+    def assertRefused(self, call, *args, **kw):
+        with self.assertRaises(MOD.HerdrError) as caught:
+            call(*args, **kw)
+        self.assertEqual(caught.exception.code, "AGY_BLOCK")
+        return str(caught.exception)
+
+    # start / spawn
+
+    def test_agy_start_in_client_project_refused_and_nothing_started(self):
+        calls = []
+        message = self.assertRefused(self.start_agy, self.projects / "acme", calls=calls)
+        self.assertIn("client project", message)
+        self.assertEqual([c for c in calls if c[0] == "agent" and c[1] == "start"], [])
+
+    def test_agy_start_in_client_subfolder_refused(self):
+        self.assertRefused(self.start_agy, self.projects / "acme" / "app" / "models")
+
+    def test_agy_start_in_a_folder_that_does_not_exist_yet_under_a_client_refused(self):
+        self.assertRefused(self.start_agy, self.projects / "acme" / "not-made-yet")
+
+    def test_agy_start_through_a_symlink_to_a_client_refused(self):
+        self.assertRefused(self.start_agy, self.link)
+        self.assertRefused(self.start_agy, self.link / "app")
+
+    def test_agy_start_through_a_symlink_inside_an_allowed_folder_refused(self):
+        (self.tools / "herdr-cli" / "x").symlink_to(self.projects / "acme" / "app")
+        self.assertRefused(self.start_agy, self.tools / "herdr-cli" / "x")
+
+    def test_agy_start_in_a_client_repo_folder_refused(self):
+        self.assertRefused(self.start_agy, self.projects / "acme-api")
+
+    def test_agy_start_in_a_private_manager_folder_refused(self):
+        self.assertRefused(self.start_agy, self.projects / "family")
+
+    def test_agy_start_in_tools_and_hq_allowed(self):
+        for folder in (self.tools / "herdr-cli", self.projects / "hq", self.projects / "misc"):
+            calls = []
+            out = self.start_agy(folder, calls=calls)
+            self.assertEqual(out["kind"], "agy")
+            self.assertEqual(len([c for c in calls if c[:2] == ["agent", "start"]]), 1)
+
+    def test_a_folder_whose_name_only_starts_like_a_client_is_allowed(self):
+        (self.projects / "acme-internal").mkdir()
+        self.start_agy(self.projects / "acme-internal")
+
+    def test_agy_start_with_unknown_pane_folder_refused(self):
+        self.assertRefused(self.start_agy, None)
+
+    def test_pi_and_rpi_start_in_a_client_project_unaffected(self):
+        calls = []
+        out = self.run_cmd(MOD.cmd_start, ["lane", "--tab", "w0:t3"], cwd=self.projects / "acme", calls=calls)
+        self.assertEqual(out["kind"], "pi")
+        self.assertEqual(len([c for c in calls if c[:2] == ["agent", "start"]]), 1)
+        out = self.run_cmd(MOD.cmd_start, ["lane", "--tab", "w0:t3", "--kind", "rpi"], cwd=self.projects / "acme")
+        self.assertEqual(out["kind"], "rpi")
+        # and with the managers file missing: pi and rpi still start
+        env = {"HOME": str(self.tmp), "HERDR_CLI_MANAGERS": str(self.tmp / "gone.yml")}
+        self.assertEqual(self.run_cmd(MOD.cmd_start, ["lane", "--tab", "w0:t3"], env=env, cwd=self.projects / "acme")["kind"], "pi")
+
+    def test_spawn_agy_with_cwd_in_a_client_project_refused_before_a_tab_is_made(self):
+        calls = []
+        argv = ["gem", "--workspace", "misc", "--kind", "agy", "--cwd", str(self.link / "app")]
+        with patch.object(MOD, "resolve_workspace", return_value=self.SPACES[0]):
+            self.assertRefused(self.run_cmd, MOD.cmd_spawn, argv, calls=calls)
+        self.assertEqual([c for c in calls if c[:2] == ["tab", "create"]], [])
+
+    def test_spawn_agy_with_cwd_outside_clients_allowed(self):
+        calls = []
+        argv = ["gem", "--workspace", "misc", "--kind", "agy", "--cwd", str(self.tools)]
+        with patch.object(MOD, "resolve_workspace", return_value=self.SPACES[0]):
+            out = self.run_cmd(MOD.cmd_spawn, argv, calls=calls)
+        self.assertEqual(out["kind"], "agy")
+        self.assertEqual(len([c for c in calls if c[:2] == ["agent", "start"]]), 1)
+
+    def test_spawn_agy_without_cwd_uses_the_workspace_folder(self):
+        argv = ["gem", "--workspace", "x", "--kind", "agy"]
+        with patch.object(MOD, "resolve_workspace", return_value=self.SPACES[1]):  # client workspace
+            self.assertRefused(self.run_cmd, MOD.cmd_spawn, argv, cwd=self.tools)
+        with patch.object(MOD, "resolve_workspace", return_value=self.SPACES[3]):  # folder in a client project
+            self.assertRefused(self.run_cmd, MOD.cmd_spawn, argv, cwd=self.projects / "acme" / "app")
+            self.assertRefused(self.run_cmd, MOD.cmd_spawn, argv, cwd=None)  # folder unknown
+            self.assertEqual(self.run_cmd(MOD.cmd_spawn, argv, cwd=self.tools)["kind"], "agy")
+
+    def test_spawn_pi_in_a_client_workspace_unaffected(self):
+        argv = ["lane", "--workspace", "x"]
+        with patch.object(MOD, "resolve_workspace", return_value=self.SPACES[1]):
+            self.assertEqual(self.run_cmd(MOD.cmd_spawn, argv, cwd=self.projects / "acme")["kind"], "pi")
+
+    # managers file missing or unusable: fail closed
+
+    def test_managers_file_missing_refuses_agy_start(self):
+        env = {"HOME": str(self.tmp), "HERDR_CLI_MANAGERS": str(self.tmp / "gone.yml")}
+        message = self.assertRefused(self.start_agy, self.tools, env=env)
+        self.assertIn("gone.yml", message)
+
+    def test_no_managers_file_set_refuses_agy_start(self):
+        self.assertRefused(self.start_agy, self.tools, env={"HOME": str(self.tmp)})
+
+    def test_setting_file_in_home_is_used(self):
+        (self.tmp / ".config/herdr-cli").mkdir(parents=True)
+        (self.tmp / ".config/herdr-cli/managers").write_text(str(self.managers) + "\n")
+        env = {"HOME": str(self.tmp), "HERDR_CLI_PROJECTS": str(self.projects)}
+        self.start_agy(self.tools, env=env)
+        self.assertRefused(self.start_agy, self.projects / "acme", env=env)
+
+    def test_broken_managers_file_refuses_agy_start(self):
+        for text in ("managers: [unclosed\n", "nothing: here\n", "managers: 5\n", "", "managers:\n  a: 7\n"):
+            self.managers.write_text(text)
+            self.assertRefused(self.start_agy, self.tools)
+
+    def test_managers_file_marking_no_client_refuses_agy_start(self):
+        self.managers.write_text(f"managers:\n  admin:\n    workspace: misc\n    cwd: {self.projects}/misc\n")
+        self.assertRefused(self.start_agy, self.tools)
+
+    # send / ask
+
+    def send_as(self, workspace_id, target="gem", agents=None, tab="w0:tZ", fn=None, calls=None, **kw):
+        env = dict(self.env, HERDR_TAB_ID=tab, HERDR_WORKSPACE_ID=workspace_id)
+        argv = [target, "--no-prefix", "hello"]
+        return self.run_cmd(fn or MOD.cmd_send, argv, env=kw.pop("env", env), agents=agents or [self.AGY, self.PI], calls=calls)
+
+    def test_send_to_agy_from_a_client_manager_tab_refused_and_nothing_sent(self):
+        for target in ("gem", "w0:t3", "w0:p3"):
+            calls = []
+            message = self.assertRefused(self.send_as, "wA", target=target, calls=calls)
+            self.assertIn("client workspace acme", message)
+            self.assertEqual([c for c in calls if c[0] == "agent" and c[1] == "prompt"], [])
+
+    def test_send_to_agy_from_a_private_manager_tab_refused(self):
+        self.assertRefused(self.send_as, "wF")
+
+    def test_send_to_agy_from_misc_and_hq_allowed(self):
+        for workspace_id in ("wM", "wT"):
+            calls = []
+            self.send_as(workspace_id, calls=calls)
+            self.assertEqual(len([c for c in calls if c[:3] == ["agent", "prompt", "gem"]]), 1)
+
+    def test_send_to_a_non_agy_tab_from_a_client_manager_unaffected(self):
+        calls = []
+        self.send_as("wA", target="lane", calls=calls)
+        self.assertEqual(len([c for c in calls if c[:3] == ["agent", "prompt", "lane"]]), 1)
+
+    def test_send_to_a_non_agy_tab_needs_no_managers_file(self):
+        env = {"HOME": str(self.tmp), "HERDR_TAB_ID": "w0:tZ", "HERDR_WORKSPACE_ID": "wA"}
+        self.send_as("wA", target="lane", env=env)
+
+    def test_send_to_agy_from_outside_herdr_allowed(self):
+        calls = []
+        self.send_as("", env=dict(self.env), calls=calls)
+        self.assertEqual(len([c for c in calls if c[:3] == ["agent", "prompt", "gem"]]), 1)
+
+    def test_send_to_agy_with_managers_file_missing_refused_from_a_herdr_tab(self):
+        env = {"HOME": str(self.tmp), "HERDR_CLI_MANAGERS": str(self.tmp / "gone.yml"),
+               "HERDR_TAB_ID": "w0:tZ", "HERDR_WORKSPACE_ID": "wM"}
+        self.assertRefused(self.send_as, "wM", env=env)
+
+    def test_send_to_agy_from_an_unknown_workspace_refused(self):
+        self.assertRefused(self.send_as, "wNOPE")
+
+    def test_sender_workspace_comes_from_the_tab_id_when_the_workspace_variable_is_missing(self):
+        env = dict(self.env, HERDR_TAB_ID="wA:t1")
+        self.assertRefused(self.send_as, "", env=env)
+
+    def test_ask_to_agy_from_a_client_manager_refused(self):
+        self.assertRefused(self.send_as, "wA", fn=MOD.cmd_ask)
+
+    def test_ask_to_agy_from_misc_reaches_herdr(self):
+        calls = []
+        self.send_as("wM", fn=MOD.cmd_ask, calls=calls)
+        self.assertEqual(len([c for c in calls if c[:2] == ["agent", "prompt"]]), 1)
+
+    def test_refusal_is_a_json_error_with_exit_1(self):
+        out = io.StringIO()
+        with patch.dict(MOD.os.environ, dict(self.env), clear=True), \
+             patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p3", "cwd": str(self.projects / "acme")}), \
+             patch.object(MOD.sys, "stdout", out):
+            code = MOD.main(["start", "gem", "--tab", "w0:t3", "--kind", "agy"])
+        body = json.loads(out.getvalue())
+        self.assertEqual(code, 1)
+        self.assertEqual((body["ok"], body["code"]), (False, "AGY_BLOCK"))
 
 
 class RpiSessionTest(unittest.TestCase):
