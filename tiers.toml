@@ -148,14 +148,9 @@ kind = "grok"
 client_ok = false
 secret_guard = false
 
-# Grok dumb ("fast"): grok-4.7-build-fast.
-[[row]]
-provider = "grok"
-tier = "dumb"
-model = "grok-4.7-build-fast"
-kind = "grok"
-client_ok = false
-secret_guard = false
+# Grok has NO dumb row (Overseer, Nov 24): grok-4.7-build-fast is the same 4.7 model on faster servers at about 2x the
+# token rate, so it burns subscription quota faster; the grok CLI has no small model (4.5 is older, not cheaper).
+# Keep build-fast out of every tier unless someone asks for speed. Dumb picks agy Hydrogen or Codex Luna instead.
 
 # ---- Fireworks through cliproxy (rpi; plain chat completions, zero retention route in models.md) ----
 

@@ -66,7 +66,9 @@ class TierTableTest(unittest.TestCase):
         table = MOD.load_tiers()
         self.assertEqual(table["order"], ORDER)
         pairs = {(r["provider"], r["tier"]) for r in table["rows"]}
-        self.assertEqual(pairs, {(p, t) for p in ORDER for t in MOD.TIERS})
+        # grok has no dumb row (Overseer, Nov 24: build-fast is the 4.7 model at 2x the token rate)
+        self.assertEqual(pairs, {(p, t) for p in ORDER for t in MOD.TIERS} - {("grok", "dumb")})
+        self.assertFalse(any("build-fast" in r["model"] for r in table["rows"]))
 
     def test_kinds_client_ok_and_secret_guard_follow_the_rules(self):
         for r in MOD.load_tiers()["rows"]:
@@ -343,7 +345,8 @@ class TierStartTest(TierWorld):
         self.assertEqual([c["provider"] for c in out["compared"]][:3], ["grok", "agy", "codex"])
 
     def test_each_tier_uses_its_own_model_row(self):
-        for tier, model in (("smart", "grok-4.7"), ("mid", "grok-4.6"), ("dumb", "grok-4.7-build-fast")):
+        # default usage: grok 100, agy 93/98, codex 92; grok has no dumb row, so dumb goes to agy Hydrogen
+        for tier, model in (("smart", "grok-4.7"), ("mid", "grok-4.6"), ("dumb", "gemini-4-hydrogen-medium")):
             started = []
             self.start(["lane", "--tier", tier], "wT:t1", started=started)
             self.assertEqual(started[0][2], ["--model", model])
@@ -373,7 +376,7 @@ class TierStartTest(TierWorld):
     def test_passthrough_flags_after_dashdash_are_kept_after_the_model(self):
         started = []
         self.start(["lane", "--tier", "dumb", "--", "--effort", "low"], "wT:t1", started=started)
-        self.assertEqual(started[0][2], ["--model", "grok-4.7-build-fast", "--effort", "low"])
+        self.assertEqual(started[0][2], ["--model", "gemini-4-hydrogen-medium", "--effort", "low"])
 
     def test_missing_usage_data_everywhere_uses_the_fixed_order(self):
         started = []
