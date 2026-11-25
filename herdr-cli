@@ -17,7 +17,7 @@ BUSY = ("agent_pane_busy", "agent_not_ready")
 TAB_ID = re.compile(r"^w[0-9A-Za-z]+:t\S+$")
 STAR = "\u2b50"
 # Old names that still work after a rename (the Admin manager became Misc on 2026-10-22).
-ALIASES = {"admin": "misc"}
+ALIASES = {"admin": "misc", "stats": "statsgxb"}  # stats: managers.yml agent name is statsgxb (Overseer, Nov 25)
 # Agent kinds herdr 0.9.1 cannot prompt (agent prompt answers agent_not_ready). send types the text
 # into the pane and presses Enter instead (Overseer, Nov 8: rpi tabs must hear heartbeats, todo-hook,
 # the router, the comms spawner and manager messages). A newline in send-text stays in rpi's input box.
