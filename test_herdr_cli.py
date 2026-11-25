@@ -240,6 +240,7 @@ class RpiStartTest(unittest.TestCase):
     def test_pi_start_unchanged_and_model_flag_goes_after_dashdash(self):
         calls = []
         with patch.object(MOD, "herdr", side_effect=lambda a, timeout=None: calls.append(list(a)) or {}), \
+             patch.object(MOD, "free_stale_name"), patch.object(MOD, "agent_row", return_value=None), \
              patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p9"}), \
              patch.object(MOD, "emit_ok", side_effect=lambda data: data):
             MOD.cmd_start(["lane2", "--tab", "w0:t9", "--model", "fireworks/x"])
@@ -262,6 +263,11 @@ class AgyKindTest(unittest.TestCase):
         spaces = patch.object(MOD, "workspaces", return_value=[{"workspace_id": "w0", "label": "scratch"}])
         spaces.start()
         self.addCleanup(spaces.stop)
+        # Stale-name release and first-run handling have their own tests (test_first_run.py).
+        for target, value in (("free_stale_name", None), ("agent_row", None)):
+            fake = patch.object(MOD, target, return_value=value)
+            fake.start()
+            self.addCleanup(fake.stop)
         env.start()
         scope.start()
         self.addCleanup(env.stop)

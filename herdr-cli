@@ -348,9 +348,106 @@ def split_extra(args):
     return args, extra
 
 
+# First-run prompt of agy (Antigravity CLI) in a folder it has not seen. Matched literally: every line below must be
+# on the screen. The answer is Enter (the highlighted choice is "Yes, I trust this folder"). Anything else is never
+# answered. grok has no known first-run prompt, so it has no entry.
+FIRST_RUN_PROMPTS = {
+    "agy": {
+        "lines": ("Do you trust the contents of this project?", "> Yes, I trust this folder", "No, exit"),
+        "keys": ["Enter"],
+    },
+}
+
+
+def agent_row(pane_id):
+    return next((a for a in agents() if a.get("pane_id") == pane_id), None)
+
+
+def pane_exists(pane_id):
+    try:
+        return any(p.get("pane_id") == pane_id for p in herdr(["pane", "list"]).get("panes") or [])
+    except HerdrError:
+        return True  # cannot tell: assume it exists
+
+
+def screen_text(pane_id, lines=40):
+    try:
+        return herdr(["agent", "read", pane_id, "--source", "visible", "--lines", str(lines)]).get("raw") or ""
+    except HerdrError:
+        return ""
+
+
+def first_run_keys(kind, screen):
+    """The keys that answer the known first-run prompt of this kind, or None when the screen shows anything else."""
+    spec = FIRST_RUN_PROMPTS.get(kind)
+    if spec and all(line in screen for line in spec["lines"]):
+        return spec["keys"]
+    return None
+
+
+def release_pane_agent(pane_id, wait_s=6):
+    """Free the name a failed start holds: stop the agent process in the pane (Ctrl-C) so herdr drops it.
+    True when no agent is left on the pane. The tab stays."""
+    deadline = time.monotonic() + wait_s
+    while agent_row(pane_id):
+        try:
+            herdr(["agent", "send-keys", pane_id, "C-c"], timeout=10)
+        except HerdrError:
+            pass
+        time.sleep(1)
+        if time.monotonic() > deadline:
+            return agent_row(pane_id) is None
+    return True
+
+
+def free_stale_name(name, pane_id):
+    """A name held by a pane that no longer exists, or by a failed start in this same pane, is freed.
+    A name held by another live pane is left alone (the start then fails with herdr's own error)."""
+    for row in agents():
+        if row.get("name") != name:
+            continue
+        holder = row.get("pane_id")
+        if holder == pane_id:
+            if row.get("launch_pending") or row.get("agent_status") == "blocked":
+                release_pane_agent(pane_id)
+        elif not pane_exists(holder):
+            try:
+                herdr(["pane", "release-agent", holder, "--source", "herdr-cli", "--agent", row.get("agent") or "agent"], timeout=10)
+            except HerdrError:
+                pass
+
+
+def settle_first_run(name, kind, pane_id, wait_s=60):
+    """After a start that herdr reports as blocked: answer the known first-run prompt (literal match, at most twice),
+    then wait until the agent can take a prompt. Any other block, an exit or a timeout releases the name and raises."""
+    deadline = time.monotonic() + wait_s
+    answered = 0
+    screen = ""
+    while time.monotonic() < deadline:
+        row = agent_row(pane_id)
+        if row is None:
+            raise HerdrError(f"{kind} start failed: the agent exited before it was ready. Screen: {screen[-400:]!r}", "START_FAILED")
+        if row.get("interactive_ready") and not row.get("launch_pending"):
+            return row
+        if row.get("agent_status") == "blocked":
+            screen = screen_text(pane_id)
+            keys = first_run_keys(kind, screen)
+            if keys and answered < 2:
+                answered += 1
+                herdr(["agent", "send-keys", pane_id, *keys], timeout=10)
+            elif not keys:
+                released = release_pane_agent(pane_id)
+                raise HerdrError(f"{kind} start blocked on a prompt this tool does not answer (name {'released' if released else 'STILL HELD: close the tab'}). "
+                                 f"Screen: {screen[-600:]!r}", "START_BLOCKED")
+        time.sleep(1)
+    released = release_pane_agent(pane_id)
+    raise HerdrError(f"{kind} start timed out after {wait_s}s, not ready (name {'released' if released else 'STILL HELD: close the tab'})", "START_TIMEOUT")
+
+
 def start_on_pane(name, kind, pane_id, retries=10, delay_ms=500, timeout=None, extra=None):
     if kind in PANE_SEND_KINDS:
         return start_rpi_on_pane(name, pane_id, extra=extra)
+    free_stale_name(name, pane_id)
     argv = ["agent", "start", name, "--kind", kind, "--pane", pane_id]
     if timeout:
         argv.extend(["--timeout", str(timeout)])
@@ -363,6 +460,13 @@ def start_on_pane(name, kind, pane_id, retries=10, delay_ms=500, timeout=None, e
             return herdr(argv)
         except HerdrError as error:
             last = error
+            row = agent_row(pane_id)
+            if row and row.get("name") == name and row.get("launch_pending"):
+                # herdr registered the agent but it is not ready. Never start again (that is the "name already used" bug).
+                if kind in AGY_KINDS:
+                    return {"agent": settle_first_run(name, kind, pane_id), "first_run_handled": True}
+                release_pane_agent(pane_id)
+                raise
             if error.code != "BUSY" or attempt == retries - 1:
                 raise
             time.sleep(delay_ms / 1000)
