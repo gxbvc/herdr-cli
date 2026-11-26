@@ -365,6 +365,28 @@ class AgyKindTest(unittest.TestCase):
                      "personal and\nGXB-internal work only", "Never route the\nsubscription through cliproxy"):
             self.assertIn(text, MOD.USAGE)
 
+    def test_command_help_prints_usage_and_sends_nothing(self):
+        # Dreamer Nov 25: `herdr-cli send --help` answered only "prompt text is empty" (32 hits)
+        for argv in (["send", "--help"], ["send", "-h"], ["ask", "--help"], ["start", "-h"]):
+            with self.subTest(argv=argv), patch.object(MOD, "herdr") as herdr, \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(MOD.main(argv), 0)
+                herdr.assert_not_called()
+                text = out.getvalue()
+                self.assertTrue(text.startswith(f"  herdr-cli {argv[0]} <"), text[:80])
+                self.assertIn("Usage:", text)
+                self.assertNotIn("prompt text is empty", text)
+
+    def test_help_later_in_the_args_is_prompt_text(self):
+        with patch.object(MOD, "resolve_target", return_value="w0:t1"), \
+                patch.object(MOD, "target_agent", return_value=None), \
+                patch.object(MOD, "herdr", return_value={"sent": True}) as herdr, \
+                patch.dict(os.environ, {"HERDR_TAB_ID": "", "HERDR_WORKSPACE_ID": ""}), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            MOD.main(["send", "w0:t1", "--no-prefix", "--help"])
+        self.assertTrue(herdr.called)
+        self.assertIn("--help", herdr.call_args[0][0])
+
 
 class AgyBlockTest(unittest.TestCase):
     """Security, Nov 24: no agy start in a client project, no send to an agy tab from a client manager's tab.
