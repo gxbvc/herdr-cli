@@ -29,8 +29,8 @@ Usage:
   herdr-cli workspaces
   herdr-cli tabs [--workspace ID|label]
   herdr-cli spawn <name> --workspace ID|label [--kind KIND] [--model M] [--cwd PATH] [--label TEXT] [--index N]
-  herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kinds agy and grok: see below)
-  herdr-cli start <name> --tab TAB_ID --tier smart|mid|dumb [--secrets] [-- AGENT_FLAGS...]   (picks provider, kind and model by tier: see below)
+  herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [--replace] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kinds agy and grok: see below)
+  herdr-cli start <name> --tab TAB_ID --tier smart|mid|dumb [--secrets] [--replace] [-- AGENT_FLAGS...]   (picks provider, kind and model by tier: see below)
   herdr-cli send <tab|name> [--no-prefix] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
   herdr-cli read <tab|name> [--lines N] [--source SOURCE]
   herdr-cli wait <tab|name> [--until STATUS] [--timeout MS]
@@ -60,7 +60,9 @@ tab refuse from a client manager's workspace), and never a secret lane: it has n
 provider with the most quota left in its tightest window (5-hour, weekly), at least floor_pct left; ties go by the fixed order in
 the table; providers with no number (Fireworks, pay per token) sit after those with a number. It prints the pick and the numbers
 compared. Filters: a client project (cwd, same test as the agy block) keeps only client_ok rows; --secrets, or a manager or HQ
-role tab, keeps only pi/rpi rows; none left: refused (TIER_NO_PROVIDER). --tier with --kind or --model is refused.
+role tab, or an app repo with config/deploy.yml (production runners and deploys), keeps only pi/rpi rows; a skip of agy or grok
+prints one line on stderr with the reason; none left: refused (TIER_NO_PROVIDER). --tier with --kind or --model is refused.
+start refuses a tab whose pane already runs an agent (PANE_BUSY) and the caller's own tab (OWN_TAB); --replace overrides both.
 spawn always uses --no-focus. A star is a leading star
 emoji on the tab label (pios reads the same prefix). Index 0 is leftmost.
 """
@@ -815,6 +817,30 @@ def client_project(cwd):
     return False, ""
 
 
+def production_app(cwd):
+    """The config/deploy.yml of the app repo that holds `cwd` (or of its main checkout, for a git worktree), or None.
+    Such a repo has production runners and deploy tools, so --tier keeps only kinds with a secret guard (Nov 26:
+    crime, permits and places lanes got agy). An unknown folder is handled by client_project (it fails closed)."""
+    if not cwd:
+        return None
+    real = os.path.realpath(os.path.expanduser(cwd))
+    starts = [real]
+    main = main_worktree(real)
+    if main and main != real:
+        starts.append(main)
+    for start in starts:
+        folder = start
+        while True:
+            candidate = os.path.join(folder, "config", "deploy.yml")
+            if os.path.isfile(candidate):
+                return candidate
+            parent = os.path.dirname(folder)
+            if parent == folder:
+                break
+            folder = parent
+    return None
+
+
 def main_worktree(real):
     """The main checkout of the git repo that holds `real`, or None. A worktree in ~/worktrees/REPO/NAME (or ~/tmp) is
     outside the client folder, but its main checkout is not (worktree central, Nov 24)."""
@@ -905,13 +931,30 @@ def choose_tier(tier, name, tab_id, cwd, secrets):
             ws_why = str(error).replace("tier refused: ", "")
         if ws_why:
             in_client, client_why = True, ws_why
+    skipped = {}  # kind without a guard -> first reason it was left out
+
+    def keep(allowed, reason):
+        for row in rows:
+            if not allowed(row) and row["kind"] in AGY_KINDS:
+                skipped.setdefault(row["kind"], reason)
+        return [row for row in rows if allowed(row)]
+
     if in_client:
-        rows = [row for row in rows if row["client_ok"]]
+        rows = keep(lambda row: row["client_ok"], f"client project ({client_why})")
         filters.append(f"client project ({client_why}): only client_ok providers")
     secret_why = secret_lane_reason(name, tab_id, secrets, extra_names=table["secret_names"])
     if secret_why:
-        rows = [row for row in rows if row["secret_guard"]]
+        rows = keep(lambda row: row["secret_guard"], f"secret lane ({secret_why})")
         filters.append(f"secret lane ({secret_why}): only pi/rpi kinds")
+    deploy_file = production_app(cwd)
+    if deploy_file:
+        prod_why = f"production app ({deploy_file} exists: production runners and deploys)"
+        rows = keep(lambda row: row["secret_guard"], prod_why)
+        filters.append(f"{prod_why}: only pi/rpi kinds")
+    if skipped:
+        kinds = sorted(skipped)
+        reasons = sorted(set(skipped.values()), key=list(skipped.values()).index)
+        print(f"herdr-cli: --tier skips {', '.join(kinds)}: {'; '.join(reasons)}", file=sys.stderr)
     if not rows:
         raise HerdrError(f"--tier {tier}: no provider is allowed here. " + "; ".join(filters), "TIER_NO_PROVIDER")
     note = None
@@ -1018,11 +1061,29 @@ def refuse_no_guard_kind(kind, name, tab_id, secrets):
                              "Use a pi or rpi kind", block_code(kind))
 
 
+def refuse_busy_pane(name, tab_id, pane_id):
+    """start types into the tab's pane. Refuse the caller's own tab, and a pane that already runs an agent (Nov 26:
+    a manager's own tab id took over the manager pane). A failed start of the same name in this pane is not busy:
+    start frees it (free_stale_name). --replace skips this check."""
+    if tab_id == os.environ.get("HERDR_TAB_ID"):
+        raise HerdrError(f"start refused: {tab_id} is your own tab, so the agent would take over this pane. "
+                         "Make a new tab (herdr-cli spawn), or pass --replace if you mean it", "OWN_TAB")
+    row = agent_row(pane_id)
+    if not row or not row.get("agent"):
+        return
+    if row.get("name") == name and (row.get("launch_pending") or row.get("agent_status") == "blocked"):
+        return
+    raise HerdrError(f"start refused: tab {tab_id} already runs {row.get('agent')} agent "
+                     f"{row.get('name') or '(no name)'} ({row.get('agent_status') or 'unknown status'}). "
+                     "Make a new tab (herdr-cli spawn), or pass --replace if you mean it", "PANE_BUSY")
+
+
 def cmd_start(args):
     args, kind = take_flag(args, "--kind", True)
     args, tab_id = take_flag(args, "--tab", True)
     args, tier = take_flag(args, "--tier", True)
     args, secrets = take_flag(args, "--secrets")
+    args, replace = take_flag(args, "--replace")
     if tier and (kind or "--model" in args):
         raise HerdrError("--tier picks the kind and the model: do not pass --kind or --model with it (one way to choose)", "USAGE")
     args, extra = split_extra(args)
@@ -1042,6 +1103,8 @@ def cmd_start(args):
         if ws_why:
             raise HerdrError(f"{kind} refused: {ws_why}. {KIND_REASON[kind]}", block_code(kind))
         refuse_no_guard_kind(kind, name, tab_id, bool(secrets))
+    if not replace:
+        refuse_busy_pane(name, tab_id, pane["pane_id"])
     start_on_pane(name, kind or "pi", pane["pane_id"], extra=extra)
     result = {"tab_id": tab_id, "name": name, "kind": kind or "pi"}
     if picked:

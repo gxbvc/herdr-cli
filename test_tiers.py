@@ -310,7 +310,9 @@ class TierWorld(unittest.TestCase):
         started = [] if started is None else started
         providers = usage_json(codex=92, grok=100, agy=(93, 98)) if usage is None else usage
         pane = {"pane_id": "p1", "cwd": str(cwd) if cwd else None}
+        self.stderr = io.StringIO()
         with patch.dict(MOD.os.environ, self.env if env is None else env, clear=True), \
+             patch.object(MOD.sys, "stderr", self.stderr), \
              patch.object(MOD, "herdr", side_effect=self.fake_herdr), \
              patch.object(MOD, "pane_for_tab", return_value=pane), \
              patch.object(MOD, "fetch_usage", return_value=(providers, {"claude": "Claude CLI command failed"}, None)), \
@@ -544,6 +546,131 @@ class TierFilterTest(TierWorld):
             code = MOD.main(["start", "lane", "--tab", "wT:t1", "--tier", "smart"])
         body = json.loads(out.getvalue())
         self.assertEqual((code, body["ok"], body["code"]), (1, False, "TIER_CONFIG"))
+
+
+class ProductionAppTest(TierWorld):
+    """Nov 26: --tier gave agy to lanes in app repos with production runners and deploys (crime, permits), and to a
+    Maps lane whose folder (an app repo) and workspace were not marked client. A repo with config/deploy.yml keeps only
+    pi/rpi kinds, and the skip prints one line with the reason."""
+
+    def app(self, name="shop"):
+        repo = self.projects / name
+        (repo / "config").mkdir(parents=True, exist_ok=True)
+        (repo / "config" / "deploy.yml").write_text("service: x\n")
+        return repo
+
+    def test_app_repo_with_deploy_file_keeps_only_rpi_and_says_why(self):
+        repo = self.app()
+        for tier in MOD.TIERS:
+            started = []
+            out = self.start(["lane", "--tier", tier], "wT:t1", cwd=repo, started=started)
+            self.assertEqual(out["kind"], "rpi", tier)
+            self.assertTrue(all(c["provider"] in ("claude", "codex", "fireworks") for c in out["compared"]))
+            self.assertIn("production app", out["filters"][0])
+            self.assertEqual(started[0][1], "rpi")
+            lines = self.stderr.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn("--tier skips agy", lines[0])
+            self.assertIn(str(repo / "config" / "deploy.yml"), lines[0])
+
+    def test_subfolder_of_an_app_repo_counts(self):
+        repo = self.app()
+        (repo / "app" / "models").mkdir(parents=True)
+        out = self.start(["lane", "--tier", "mid"], "wT:t1", cwd=repo / "app" / "models")
+        self.assertEqual(out["kind"], "rpi")
+
+    def test_git_worktree_of_an_app_repo_counts(self):
+        repo = self.app()
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+        git("init", "-q")
+        git("add", "-A")
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "x")
+        wt = self.tmp / "worktrees" / "shop" / "lane"
+        git("worktree", "add", "-q", str(wt))
+        (wt / "config" / "deploy.yml").unlink()  # even if the worktree itself lacks it, the main checkout has it
+        out = self.start(["lane", "--tier", "mid"], "wT:t1", cwd=wt)
+        self.assertEqual(out["kind"], "rpi")
+        self.assertIn("production app", out["filters"][0])
+
+    def test_maps_lane_case_non_client_workspace_and_folder_but_an_app_repo(self):
+        # the lane ran in a non-client workspace (misc lane here) and a non-client app repo; grok and agy had the most quota
+        repo = self.app("places")
+        env = dict(self.env, HERDR_WORKSPACE_ID="wM", HERDR_TAB_ID="wM:t1")
+        out = self.start(["geo-lane", "--tier", "mid"], "wM:t2", cwd=repo, env=env)
+        self.assertEqual(out["kind"], "rpi")
+        self.assertEqual(out["provider"], "codex")
+
+    def test_folder_without_deploy_file_keeps_all_and_prints_nothing(self):
+        out = self.start(["lane", "--tier", "mid"], "wT:t1")
+        self.assertEqual(out["provider"], "grok")
+        self.assertEqual(self.stderr.getvalue(), "")
+
+    def test_client_and_secret_skips_print_one_line_too(self):
+        self.start(["lane", "--tier", "mid"], "wA:t2", cwd=self.projects / "acme")
+        lines = self.stderr.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("skips agy, grok: client project", lines[0])
+        self.start(["lane", "--tier", "mid", "--secrets"], "wT:t1")
+        self.assertIn("skips agy, grok: secret lane (--secrets was passed)", self.stderr.getvalue())
+
+    def test_rpi_pick_prints_nothing_when_nothing_is_skipped(self):
+        self.start(["lane", "--tier", "smart"], "wT:t1", usage=usage_json(codex=95, grok=10, agy=(20, 20)))
+        self.assertEqual(self.stderr.getvalue(), "")
+
+
+class BusyPaneTest(TierWorld):
+    """pc_97e72126: start --tab with the caller's own tab id took over the manager pane. start refuses a pane that
+    already runs an agent and the caller's own tab, unless --replace."""
+
+    def test_pane_with_a_live_agent_is_refused_and_nothing_starts(self):
+        for kind in ("pi", "rpi", "agy"):
+            self.agents = [{"pane_id": "p1", "tab_id": "wT:t1", "agent": "pi", "name": "boss", "agent_status": "idle"}]
+            started = []
+            msg = self.refused(self.start, ["lane", "--kind", kind], "wT:t1", started=started, code="PANE_BUSY")
+            self.assertIn("already runs pi agent boss", msg)
+            self.assertIn("--replace", msg)
+            self.assertEqual(started, [])
+
+    def test_busy_pane_is_refused_with_tier_too(self):
+        self.agents = [{"pane_id": "p1", "tab_id": "wT:t1", "agent": "rpi", "name": "x", "agent_status": "working"}]
+        started = []
+        self.refused(self.start, ["lane", "--tier", "mid"], "wT:t1", started=started, code="PANE_BUSY")
+        self.assertEqual(started, [])
+
+    def test_replace_starts_anyway(self):
+        self.agents = [{"pane_id": "p1", "tab_id": "wT:t1", "agent": "pi", "name": "boss", "agent_status": "idle"}]
+        started = []
+        self.start(["lane", "--kind", "pi", "--replace"], "wT:t1", started=started)
+        self.assertEqual(started, [("lane", "pi", [])])
+
+    def test_own_tab_is_refused_even_with_no_agent_row(self):
+        env = dict(self.env, HERDR_TAB_ID="wT:t1", HERDR_WORKSPACE_ID="wT")
+        started = []
+        msg = self.refused(self.start, ["lane", "--kind", "pi"], "wT:t1", env=env, started=started, code="OWN_TAB")
+        self.assertIn("your own tab", msg)
+        self.assertEqual(started, [])
+        self.start(["lane", "--kind", "pi", "--replace"], "wT:t1", env=env, started=started)
+        self.assertEqual(started, [("lane", "pi", [])])
+
+    def test_another_tab_from_inside_herdr_is_fine(self):
+        env = dict(self.env, HERDR_TAB_ID="wT:t2", HERDR_WORKSPACE_ID="wT")
+        started = []
+        self.start(["lane", "--kind", "pi"], "wT:t1", env=env, started=started)
+        self.assertEqual(started, [("lane", "pi", [])])
+
+    def test_plain_shell_pane_and_failed_start_of_the_same_name_are_not_busy(self):
+        for row in ({"pane_id": "p1", "agent": None, "name": None},
+                    {"pane_id": "p1", "agent": "agy", "name": "lane", "agent_status": "blocked"},
+                    {"pane_id": "p1", "agent": "pi", "name": "lane", "launch_pending": True},
+                    {"pane_id": "p9", "agent": "pi", "name": "other", "agent_status": "idle"}):
+            self.agents = [row]
+            started = []
+            self.start(["lane", "--kind", "pi"], "wT:t1", started=started)
+            self.assertEqual(started, [("lane", "pi", [])], row)
+
+    def test_blocked_agent_with_another_name_is_busy(self):
+        self.agents = [{"pane_id": "p1", "agent": "agy", "name": "gem", "agent_status": "blocked"}]
+        self.refused(self.start, ["lane", "--kind", "pi"], "wT:t1", code="PANE_BUSY")
 
 
 class GrokKindTest(TierWorld):
