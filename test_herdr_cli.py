@@ -206,6 +206,8 @@ class RpiStartTest(unittest.TestCase):
                 return {"agents": [{"pane_id": "w0:pY4", "tab_id": "w0:tY4", "agent": kind, "name": None}]}
             if args[:2] == ["pane", "list"]:
                 return {"panes": [{"pane_id": "w0:pY4", "tab_id": "w0:tY4"}]}
+            if args[:2] == ["pane", "process-info"]:  # the pane is at its shell prompt before rpi runs
+                return {"process_info": {"shell_pid": 10, "foreground_process_group_id": 10, "foreground_processes": []}}
             return {"agent": {"name": "x"}}
 
         return fake
@@ -241,6 +243,7 @@ class RpiStartTest(unittest.TestCase):
         calls = []
         with patch.object(MOD, "herdr", side_effect=lambda a, timeout=None: calls.append(list(a)) or {}), \
              patch.object(MOD, "free_stale_name"), patch.object(MOD, "agent_row", return_value=None), \
+             patch.object(MOD, "require_shell_prompt"), \
              patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p9"}), \
              patch.object(MOD, "emit_ok", side_effect=lambda data: data):
             MOD.cmd_start(["lane2", "--tab", "w0:t9", "--model", "fireworks/x"])
@@ -264,7 +267,8 @@ class AgyKindTest(unittest.TestCase):
         spaces.start()
         self.addCleanup(spaces.stop)
         # Stale-name release and first-run handling have their own tests (test_first_run.py).
-        for target, value in (("free_stale_name", None), ("agent_row", None)):
+        # The shell-prompt check has its own tests (test_tiers.py ReplaceTest).
+        for target, value in (("free_stale_name", None), ("agent_row", None), ("require_shell_prompt", None)):
             fake = patch.object(MOD, target, return_value=value)
             fake.start()
             self.addCleanup(fake.stop)
@@ -350,6 +354,7 @@ class AgyKindTest(unittest.TestCase):
         refusal = subprocess.CompletedProcess([], 2, stdout="", stderr="error: invalid value 'nope' for '--kind <KIND>'")
         with patch.object(MOD.subprocess, "run", return_value=refusal) as run, \
              patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p3"}), \
+             patch.object(MOD, "require_shell_prompt"), \
              patch.object(MOD.time, "sleep", return_value=None), \
              patch.object(MOD.sys, "stdout", new_callable=io.StringIO) as out:
             code = MOD.main(["start", "x", "--tab", "w0:t3", "--kind", "nope"])
@@ -440,6 +445,7 @@ class AgyBlockTest(unittest.TestCase):
              patch.object(MOD, "pane_for_tab", return_value=pane), \
              patch.object(MOD, "journal_send", return_value=None), \
              patch.object(MOD, "start_rpi_on_pane", return_value={}), \
+             patch.object(MOD, "require_shell_prompt"), \
              patch.object(MOD, "emit_ok", side_effect=lambda data: data):
             return fn(argv)
 

@@ -48,6 +48,10 @@ Filters (in code): a client project (the tab's cwd, same test as the agy block) 
 
 **Busy panes** (pc_97e72126): `start` types into the tab's pane, so it refuses the caller's own tab (`$HERDR_TAB_ID`, code `OWN_TAB`) and a pane where herdr already lists an agent (`PANE_BUSY`). A failed start of the same name in that pane (pending or blocked) is not busy. `--replace` skips both checks. Make a new tab with `spawn` instead.
 
+**Shell prompt and --replace** (pc_6d93e3e0): `start` types the launcher only when the pane is at a shell prompt (`herdr pane process-info`: the foreground process group is the shell), else `PANE_NOT_AT_PROMPT`. Never into a running program. `--replace` first stops the agent herdr lists on the pane: SIGTERM to the exact PIDs in the pane's foreground group (from herdr; never the shell, never pkill or killall), then waits up to 15 s for the prompt and starts. It refuses, and types nothing: when herdr cannot read the processes or the prompt does not come back (`REPLACE_NO_PROMPT`; the message lists the PIDs signalled), when the program is not an agent herdr lists (`REPLACE_NOT_AGENT`, nothing signalled), and when the agent is the one running this command (`REPLACE_OWN_AGENT`, nothing signalled). The output has `replaced: {agent, name, pids}`.
+
+**Dry run**: `start ... --dry-run` runs every check and the tier pick, prints the pick, `why`, the pane's agent, `at_shell_prompt` and `would_stop_pids`, and stops, types and starts nothing. A provider below `floor_pct` shows in `why` as `codex 3% left (week 3%): below the 5% floor, used only after every other provider`.
+
 Target is a **tab id** (`w0:t37`) or an agent **name**. `--kind` defaults to `pi`. `spawn` creates a tab (`--no-focus`) then starts the agent; `--index` moves it after start.
 
 JSON: `{"ok":true,"data":...}` or `{"ok":false,"error":"...","code":"..."}`. `status --pretty` prints a table instead.

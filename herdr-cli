@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -29,8 +30,8 @@ Usage:
   herdr-cli workspaces
   herdr-cli tabs [--workspace ID|label]
   herdr-cli spawn <name> --workspace ID|label [--kind KIND] [--model M] [--cwd PATH] [--label TEXT] [--index N]
-  herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [--replace] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kinds agy and grok: see below)
-  herdr-cli start <name> --tab TAB_ID --tier s|a|b|c [--secrets] [--replace] [-- AGENT_FLAGS...]   (aliases: smart=a, mid=b, dumb=c; picks provider, kind, model and effort by tier)
+  herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [--replace] [--dry-run] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kinds agy and grok: see below)
+  herdr-cli start <name> --tab TAB_ID --tier s|a|b|c [--secrets] [--replace] [--dry-run] [-- AGENT_FLAGS...]   (aliases: smart=a, mid=b, dumb=c; picks provider, kind, model and effort by tier)
   herdr-cli send <tab|name> [--no-prefix] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
   herdr-cli read <tab|name> [--lines N] [--source SOURCE]
   herdr-cli wait <tab|name> [--until STATUS] [--timeout MS]
@@ -63,6 +64,11 @@ compared. Filters: a client project (cwd, same test as the agy block) keeps only
 role tab, or an app repo with config/deploy.yml (production runners and deploys), keeps only pi/rpi rows; a skip of agy or grok
 prints one line on stderr with the reason; none left: refused (TIER_NO_PROVIDER). --tier with --kind or --model is refused.
 start refuses a tab whose pane already runs an agent (PANE_BUSY) and the caller's own tab (OWN_TAB); --replace overrides both.
+start types the launcher only at a shell prompt (herdr process-info), else PANE_NOT_AT_PROMPT. --replace first stops the agent
+herdr lists on the pane: SIGTERM to its exact PIDs from herdr process-info (never the shell, never pkill), then waits for the
+prompt. It refuses and types nothing when it cannot read the processes or the prompt does not come back (REPLACE_NO_PROMPT),
+when the program is not a listed agent (REPLACE_NOT_AGENT), or when the agent runs this command (REPLACE_OWN_AGENT).
+--dry-run prints the pick (and the pane's agent, prompt state and the PIDs --replace would stop); nothing is stopped or started.
 spawn always uses --no-focus. A star is a leading star
 emoji on the tab label (pios reads the same prefix). Index 0 is leftmost.
 """
@@ -814,12 +820,13 @@ def rank_providers(rows, windows, order, floor, prefer_first=()):
     return entries
 
 
-def describe_entry(entry, errors=None):
+def describe_entry(entry, errors=None, floor=None):
     if entry["left"] is None:
         why = (errors or {}).get(entry["provider"])
         return f"{entry['provider']} no usage data" + (f" ({why})" if why else "")
     windows = ", ".join(f"{name} {percent:g}%" for name, percent in entry["windows"].items())
-    return f"{entry['provider']} {entry['left']:g}% left ({windows})" + (" below the floor" if entry["group"] == 2 else "")
+    below = f": below the {floor:g}% floor, used only after every other provider" if entry["group"] == 2 and floor is not None else ""
+    return f"{entry['provider']} {entry['left']:g}% left ({windows})" + (below or (" below the floor" if entry["group"] == 2 else ""))
 
 
 def explain_pick(tier, entries, floor, errors=None):
@@ -837,13 +844,13 @@ def explain_pick(tier, entries, floor, errors=None):
         elif second["group"] == 0:
             reason = f"most quota left in its tightest window ({best['left']:g}% vs {second['left']:g}% for {second['provider']})"
         else:
-            reason = "the only allowed provider with a usage number and quota left"
+            reason = f"the only allowed provider at or above the {floor:g}% floor"
     elif best["group"] == 1:
         reason = (f"no allowed provider has a usage number with at least {floor:g}% left; it is first in the fixed order "
                   "among those without a number")
     else:
         reason = f"every allowed provider is below {floor:g}% left; it has the most"
-    return f"{head} ({reason}). Compared: " + "; ".join(describe_entry(e, errors) for e in entries)
+    return f"{head} ({reason}). Compared: " + "; ".join(describe_entry(e, errors, floor) for e in entries)
 
 
 def client_project(cwd):
@@ -1116,18 +1123,149 @@ def refuse_no_guard_kind(kind, name, tab_id, secrets):
                              "Use a pi or rpi kind", block_code(kind))
 
 
+def signal_pid(pid, sig):
+    """Signal one exact PID (never pkill or killall)."""
+    os.kill(pid, sig)
+
+
+def ancestor_pids():
+    """This process and its parents up to launchd, so --replace never stops the agent that runs this command."""
+    pids, pid = [], os.getpid()
+    while pid > 1 and len(pids) < 64:
+        pids.append(pid)
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            break
+        pid = int(out) if out.isdigit() else 0
+    return pids
+
+
+# pc_6d93e3e0 (Nov 28): `start --replace` on a tab with a busy rpi typed the launcher into rpi's input box, because
+# --replace only skipped the busy check. Now start types only at a shell prompt (herdr's process-info: the pane's
+# foreground process group is the shell), and --replace first stops the listed agent by its exact PIDs.
+REPLACE_WAIT_S = 15
+PROMPT_WAIT_S = 5
+POLL_S = 0.5
+NOTHING_DONE = "Nothing was stopped or typed into the pane"
+
+
+def pane_process_info(pane_id):
+    """herdr's process info for a pane: shell_pid, foreground_process_group_id, foreground_processes."""
+    info = herdr(["pane", "process-info", "--pane", pane_id], timeout=10).get("process_info")
+    if not isinstance(info, dict) or not isinstance(info.get("shell_pid"), int):
+        raise HerdrError(f"herdr gave no process info for pane {pane_id}", "HERDR")
+    return info
+
+
+def at_shell_prompt(info):
+    return info.get("foreground_process_group_id") == info.get("shell_pid")
+
+
+def foreground_pids(info):
+    """The PIDs in the pane's foreground group, never the shell itself."""
+    shell = info.get("shell_pid")
+    return [p["pid"] for p in info.get("foreground_processes") or []
+            if isinstance(p.get("pid"), int) and p["pid"] > 1 and p["pid"] != shell]
+
+
+def describe_processes(info):
+    shell = info.get("shell_pid")
+    rows = [p for p in info.get("foreground_processes") or [] if p.get("pid") != shell]
+    return ", ".join(f"{p.get('name') or p.get('argv0') or '?'} {p.get('pid')}" for p in rows) or "an unknown program"
+
+
+def wait_for_prompt(pane_id, wait_s):
+    """The process info once the pane is at a shell prompt, or None after wait_s."""
+    for attempt in range(max(1, int(wait_s / POLL_S))):
+        try:
+            info = pane_process_info(pane_id)
+            if at_shell_prompt(info):
+                return info
+        except HerdrError:
+            pass
+        time.sleep(POLL_S)
+    return None
+
+
+def require_shell_prompt(tab_id, pane_id, wait_s=None):
+    """start types the launcher into the pane: refuse unless the pane is at a shell prompt. Fails closed."""
+    if wait_for_prompt(pane_id, PROMPT_WAIT_S if wait_s is None else wait_s):
+        return
+    try:
+        what = describe_processes(pane_process_info(pane_id))
+    except HerdrError as error:
+        what = f"unknown: herdr could not read its processes ({error})"
+    raise HerdrError(f"start refused: tab {tab_id} is not at a shell prompt (it runs {what}), so the launcher would be typed into "
+                     "that program. Pass --replace to stop an agent herdr lists there, or make a new tab (herdr-cli spawn). "
+                     f"{NOTHING_DONE}", "PANE_NOT_AT_PROMPT")
+
+
+def stop_pane_agent(tab_id, pane_id, wait_s=None):
+    """--replace: stop the agent herdr lists on the pane by its exact PIDs (herdr process-info; SIGTERM, never pkill), then
+    wait for the shell prompt. Returns {agent, name, pids} of what was stopped, or None when the pane was already at a
+    prompt. Refuses, before it signals anything, when the processes cannot be read (REPLACE_NO_PROMPT), when the program
+    is not an agent herdr lists (REPLACE_NOT_AGENT), or when it is the agent running this command (REPLACE_OWN_AGENT).
+    Refuses with REPLACE_NO_PROMPT, and types nothing, when the prompt does not come back."""
+    wait_s = REPLACE_WAIT_S if wait_s is None else wait_s
+    try:
+        info = pane_process_info(pane_id)
+    except HerdrError as error:
+        raise HerdrError(f"start --replace refused: cannot read the processes of tab {tab_id} through herdr ({error}). {NOTHING_DONE}",
+                         "REPLACE_NO_PROMPT") from error
+    if at_shell_prompt(info):
+        return None
+    row = agent_row(pane_id)
+    pids = foreground_pids(info)
+    what = describe_processes(info)
+    if not row or not row.get("agent"):
+        raise HerdrError(f"start --replace refused: tab {tab_id} runs {what}, which herdr does not list as an agent, so --replace "
+                         f"will not stop it. {NOTHING_DONE}", "REPLACE_NOT_AGENT")
+    if not pids:
+        raise HerdrError(f"start --replace refused: tab {tab_id} is not at a shell prompt, but herdr shows no process to stop. "
+                         f"{NOTHING_DONE}", "REPLACE_NO_PROMPT")
+    own = set(ancestor_pids())
+    mine = [pid for pid in pids if pid in own]
+    if mine:
+        raise HerdrError(f"start --replace refused: {row.get('agent')} agent {row.get('name') or ''} in tab {tab_id} (pid "
+                         f"{', '.join(map(str, mine))}) is running this command. Make a new tab (herdr-cli spawn). {NOTHING_DONE}",
+                         "REPLACE_OWN_AGENT")
+    for pid in pids:
+        try:
+            signal_pid(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass  # already gone
+        except OSError:
+            break  # not ours to stop: the prompt check below refuses
+    if wait_for_prompt(pane_id, wait_s) is None:
+        raise HerdrError(f"start --replace refused: sent SIGTERM to {row.get('agent')} agent {row.get('name') or ''} in tab {tab_id} "
+                         f"(pids {', '.join(map(str, pids))}), but the pane did not return to a shell prompt within {wait_s:g}s. "
+                         "Nothing was typed into the pane and no agent was started. Check the tab by hand.", "REPLACE_NO_PROMPT")
+    # herdr can hold the agent row a moment after the process exits; then release it so the new start is not busy
+    for attempt in range(max(1, int(3 / POLL_S))):
+        if not agent_row(pane_id):
+            break
+        time.sleep(POLL_S)
+    else:
+        try:
+            herdr(["pane", "release-agent", pane_id, "--source", "herdr-cli", "--agent", row.get("agent") or "agent"], timeout=10)
+        except HerdrError:
+            pass
+    return {"agent": row.get("agent"), "name": row.get("name"), "pids": pids}
+
+
 def refuse_busy_pane(name, tab_id, pane_id):
     """start types into the tab's pane. Refuse the caller's own tab, and a pane that already runs an agent (Nov 26:
     a manager's own tab id took over the manager pane). A failed start of the same name in this pane is not busy:
-    start frees it (free_stale_name). --replace skips this check."""
+    start frees it (free_stale_name). --replace skips this check. Returns the pane's agent row (None for no agent)."""
     if tab_id == os.environ.get("HERDR_TAB_ID"):
         raise HerdrError(f"start refused: {tab_id} is your own tab, so the agent would take over this pane. "
                          "Make a new tab (herdr-cli spawn), or pass --replace if you mean it", "OWN_TAB")
     row = agent_row(pane_id)
     if not row or not row.get("agent"):
-        return
+        return None
     if row.get("name") == name and (row.get("launch_pending") or row.get("agent_status") == "blocked"):
-        return
+        return row
     raise HerdrError(f"start refused: tab {tab_id} already runs {row.get('agent')} agent "
                      f"{row.get('name') or '(no name)'} ({row.get('agent_status') or 'unknown status'}). "
                      "Make a new tab (herdr-cli spawn), or pass --replace if you mean it", "PANE_BUSY")
@@ -1139,6 +1277,7 @@ def cmd_start(args):
     args, tier = take_flag(args, "--tier", True)
     args, secrets = take_flag(args, "--secrets")
     args, replace = take_flag(args, "--replace")
+    args, dry_run = take_flag(args, "--dry-run")
     if tier and (kind or "--model" in args):
         raise HerdrError("--tier picks the kind and the model: do not pass --kind or --model with it (one way to choose)", "USAGE")
     args, extra = split_extra(args)
@@ -1159,12 +1298,34 @@ def cmd_start(args):
         if ws_why:
             raise HerdrError(f"{kind} refused: {ws_why}. {KIND_REASON[kind]}", block_code(kind))
         refuse_no_guard_kind(kind, name, tab_id, bool(secrets))
-    if not replace:
-        refuse_busy_pane(name, tab_id, pane["pane_id"])
-    start_on_pane(name, kind or "pi", pane["pane_id"], extra=extra)
+    pane_id = pane["pane_id"]
     result = {"tab_id": tab_id, "name": name, "kind": kind or "pi"}
     if picked:
         result.update({k: picked[k] for k in ("tier", "provider", "model", "effort", "why", "compared", "filters") if k in picked})
+    if dry_run:
+        # read only: report the pick and the pane; nothing is stopped, typed or started
+        row = agent_row(pane_id)
+        facts = {"agent": {"agent": row.get("agent"), "name": row.get("name"), "status": row.get("agent_status")}
+                 if row and row.get("agent") else None}
+        try:
+            info = pane_process_info(pane_id)
+            facts.update({"at_shell_prompt": at_shell_prompt(info), "would_stop_pids": [] if at_shell_prompt(info) else foreground_pids(info)})
+        except HerdrError as error:
+            facts.update({"at_shell_prompt": None, "process_info_error": str(error)})
+        result.update({"dry_run": True, "extra": extra, "pane": facts})
+        return emit_ok(result)
+    same_failed = False  # refuse_busy_pane lets through only a failed start of this same name
+    if replace:
+        replaced = stop_pane_agent(tab_id, pane_id)
+        if replaced:
+            result["replaced"] = replaced
+    else:
+        same_failed = refuse_busy_pane(name, tab_id, pane_id) is not None
+    if not (same_failed and (kind or "pi") not in PANE_SEND_KINDS):
+        # a failed start of the same name (non-rpi) is freed by start_on_pane (free_stale_name); every other start must
+        # find a shell prompt, so the launcher is never typed into a running program
+        require_shell_prompt(tab_id, pane_id)
+    start_on_pane(name, kind or "pi", pane_id, extra=extra)
     return emit_ok(result)
 
 

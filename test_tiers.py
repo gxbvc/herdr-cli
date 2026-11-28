@@ -254,6 +254,16 @@ class PickerTest(unittest.TestCase):
         self.assertIn("claude no usage data (Claude CLI command failed)", why)
         self.assertIn("fireworks no usage data", why)
 
+    def test_the_why_names_the_floor_when_it_skips_a_provider(self):
+        # Nov 28 (pc_6d93e3e0): codex had 3% left, claude 99%; the why said only "below the floor"
+        table = MOD.load_tiers()
+        rows = [row("codex"), row("claude"), row("fireworks")]
+        entries = MOD.rank_providers(rows, windows_for(table, usage_json(claude=(99, 99), codex=3)), ORDER, 5)
+        self.assertEqual([e["provider"] for e in entries], ["claude", "fireworks", "codex"])
+        why = MOD.explain_pick("b", entries, 5)
+        self.assertIn("codex 3% left (week 3%): below the 5% floor, used only after every other provider", why)
+        self.assertIn("the only allowed provider at or above the 5% floor", why)
+
     def test_the_why_says_tie_and_no_data_reasons(self):
         tie = MOD.explain_pick("smart", self.rank(usage_json(codex=70, grok=70), ["codex", "grok"]), 5)
         self.assertIn("tied at 70% left with grok; the fixed order puts codex first", tie)
@@ -307,14 +317,42 @@ class TierWorld(unittest.TestCase):
             return {"agents": list(getattr(self, "agents", []))}
         if args[:2] == ["pane", "list"]:
             return {"panes": [{"tab_id": "wX:t1", "pane_id": "p1", "cwd": str(getattr(self, "cwd", self.tmp))}]}
+        if args[:2] == ["pane", "process-info"]:
+            return {"process_info": self.process_info()}
         if args[:2] == ["tab", "create"]:
             return {"tab": {"tab_id": "wX:t1", "label": "x"}, "root_pane": {"pane_id": "p1"}}
         return {}
+
+    SHELL = 100
+
+    def process_info(self):
+        """Fake `herdr pane process-info`: the shell, plus the foreground programs left in self.fg (none: at the prompt)."""
+        if getattr(self, "process_info_broken", False):
+            raise MOD.HerdrError("unknown command", "HERDR")
+        fg = list(getattr(self, "fg", []))
+        return {"pane_id": "p1", "shell_pid": self.SHELL,
+                "foreground_process_group_id": fg[-1]["pid"] if fg else self.SHELL,
+                "foreground_processes": fg or [{"pid": self.SHELL, "name": "zsh"}]}
+
+    def fake_signal(self, pid, sig):
+        """Fake kill by exact PID. A process in self.fg exits on SIGTERM unless self.ignores_term; when the last agent
+        process exits, herdr drops the agent row (unless self.row_lingers)."""
+        self.events.append(("signal", pid, sig))
+        if getattr(self, "ignores_term", False):
+            return
+        self.fg = [p for p in getattr(self, "fg", []) if p["pid"] != pid]
+        if not self.fg and not getattr(self, "row_lingers", False):
+            self.agents = [a for a in getattr(self, "agents", []) if a.get("pane_id") != "p1"]
 
     def run_cmd(self, fn, argv, cwd, usage=None, env=None, started=None):
         """Run a command against the fake world. `started` collects (name, kind, extra) of every start_on_pane."""
         self.cwd = cwd
         started = [] if started is None else started
+        self.events = getattr(self, "events", [])
+
+        def fake_start(name, kind, pane_id, **kw):
+            self.events.append(("start", name))
+            started.append((name, kind, kw.get("extra")))
         providers = usage_json(codex=92, grok=100, agy=(93, 98)) if usage is None else usage
         pane = {"pane_id": "p1", "cwd": str(cwd) if cwd else None}
         self.stderr = io.StringIO()
@@ -323,7 +361,10 @@ class TierWorld(unittest.TestCase):
              patch.object(MOD, "herdr", side_effect=self.fake_herdr), \
              patch.object(MOD, "pane_for_tab", return_value=pane), \
              patch.object(MOD, "fetch_usage", return_value=(providers, {"claude": "Claude CLI command failed"}, None)), \
-             patch.object(MOD, "start_on_pane", side_effect=lambda name, kind, pane_id, **kw: started.append((name, kind, kw.get("extra")))), \
+             patch.object(MOD, "start_on_pane", side_effect=fake_start), \
+             patch.object(MOD, "signal_pid", side_effect=self.fake_signal), \
+             patch.object(MOD, "ancestor_pids", side_effect=lambda: list(getattr(self, "ancestors", [1, 2]))), \
+             patch.object(MOD.time, "sleep", return_value=None), \
              patch.object(MOD, "journal_send", return_value=None), \
              patch.object(MOD, "emit_ok", side_effect=lambda data: data):
             return fn(argv)
@@ -676,18 +717,20 @@ class BusyPaneTest(TierWorld):
 
     def test_replace_starts_anyway(self):
         self.agents = [{"pane_id": "p1", "tab_id": "wT:t1", "agent": "pi", "name": "boss", "agent_status": "idle"}]
+        self.fg = [{"pid": 700, "name": "node", "argv0": "pi"}]
         started = []
         self.start(["lane", "--kind", "pi", "--replace"], "wT:t1", started=started)
         self.assertEqual(started, [("lane", "pi", [])])
+        self.assertEqual(self.events, [("signal", 700, MOD.signal.SIGTERM), ("start", "lane")])
 
-    def test_own_tab_is_refused_even_with_no_agent_row(self):
-        env = dict(self.env, HERDR_TAB_ID="wT:t1", HERDR_WORKSPACE_ID="wT")
+    def test_plain_start_refuses_a_pane_that_is_not_at_a_shell_prompt(self):
+        # herdr lists no agent, but a program holds the pane: typing the launcher would go into that program
+        self.fg = [{"pid": 800, "name": "vim"}]
         started = []
-        msg = self.refused(self.start, ["lane", "--kind", "pi"], "wT:t1", env=env, started=started, code="OWN_TAB")
-        self.assertIn("your own tab", msg)
-        self.assertEqual(started, [])
-        self.start(["lane", "--kind", "pi", "--replace"], "wT:t1", env=env, started=started)
-        self.assertEqual(started, [("lane", "pi", [])])
+        msg = self.refused(self.start, ["lane", "--kind", "rpi"], "wT:t1", started=started, code="PANE_NOT_AT_PROMPT")
+        self.assertIn("vim 800", msg)
+        self.assertEqual((started, self.events), ([], []))
+
 
     def test_another_tab_from_inside_herdr_is_fine(self):
         env = dict(self.env, HERDR_TAB_ID="wT:t2", HERDR_WORKSPACE_ID="wT")
@@ -709,6 +752,92 @@ class BusyPaneTest(TierWorld):
         self.agents = [{"pane_id": "p1", "agent": "agy", "name": "gem", "agent_status": "blocked"}]
         self.refused(self.start, ["lane", "--kind", "pi"], "wT:t1", code="PANE_BUSY")
 
+
+class ReplaceTest(TierWorld):
+    """pc_6d93e3e0 (Nov 28): `start NAME --tab T --tier mid --secrets --replace` on a tab with a busy rpi typed the
+    launcher into the running rpi's input box. --replace must stop the agent by its exact PIDs (read from herdr), wait for
+    the shell prompt, then start; if no prompt, refuse and type nothing. Never type into a running agent."""
+
+    BUSY_RPI = [{"pid": 3734, "name": "rpi", "argv0": "rpi"}, {"pid": 1914, "name": "bash", "argv0": "bash"}]
+
+    def setUp(self):
+        super().setUp()
+        self.agents = [{"pane_id": "p1", "tab_id": "wT:t1", "agent": "rpi", "name": "old", "agent_status": "working"}]
+        self.fg = list(self.BUSY_RPI)
+
+    def test_replace_on_a_busy_rpi_stops_its_exact_pids_then_starts(self):
+        started = []
+        out = self.start(["lane", "--tier", "mid", "--secrets", "--replace"], "wT:t1", started=started)
+        term = MOD.signal.SIGTERM
+        self.assertEqual(self.events, [("signal", 3734, term), ("signal", 1914, term), ("start", "lane")])
+        self.assertNotIn(self.SHELL, [e[1] for e in self.events if e[0] == "signal"])
+        self.assertEqual(started[0][:2], ("lane", "rpi"))
+        self.assertEqual(out["replaced"], {"agent": "rpi", "name": "old", "pids": [3734, 1914]})
+        # nothing was typed into the pane by herdr-cli itself before the agent was gone
+        self.assertFalse([c for c in self.calls if c[:2] in (["pane", "send-text"], ["pane", "run"], ["agent", "prompt"])])
+
+    def test_replace_that_cannot_reach_a_prompt_is_refused_and_nothing_starts(self):
+        self.ignores_term = True
+        started = []
+        msg = self.refused(self.start, ["lane", "--kind", "rpi", "--replace"], "wT:t1", started=started, code="REPLACE_NO_PROMPT")
+        self.assertIn("3734", msg)
+        self.assertIn("Nothing was typed", msg)
+        self.assertEqual(started, [])
+        self.assertFalse([e for e in self.events if e[0] == "signal" and e[2] != MOD.signal.SIGTERM])
+
+    def test_replace_with_unreadable_process_info_stops_nothing(self):
+        self.process_info_broken = True
+        started = []
+        self.refused(self.start, ["lane", "--kind", "rpi", "--replace"], "wT:t1", started=started, code="REPLACE_NO_PROMPT")
+        self.assertEqual((started, self.events), ([], []))
+
+    def test_replace_never_stops_a_program_herdr_does_not_list_as_an_agent(self):
+        self.agents = []
+        self.fg = [{"pid": 800, "name": "vim"}]
+        started = []
+        msg = self.refused(self.start, ["lane", "--kind", "pi", "--replace"], "wT:t1", started=started, code="REPLACE_NOT_AGENT")
+        self.assertIn("vim 800", msg)
+        self.assertEqual((started, self.events), ([], []))
+
+    def test_replace_refuses_to_stop_the_agent_running_this_command(self):
+        self.ancestors = [5, 1914, 1]
+        started = []
+        self.refused(self.start, ["lane", "--kind", "pi", "--replace"], "wT:t1", started=started, code="REPLACE_OWN_AGENT")
+        self.assertEqual((started, self.events), ([], []))
+
+    def test_replace_releases_an_agent_row_herdr_still_holds_after_exit(self):
+        self.row_lingers = True
+        started = []
+        self.start(["lane", "--kind", "pi", "--replace"], "wT:t1", started=started)
+        self.assertTrue([c for c in self.calls if c[:2] == ["pane", "release-agent"]])
+        self.assertEqual(started, [("lane", "pi", [])])
+
+    def test_replace_on_a_pane_already_at_the_prompt_stops_nothing(self):
+        self.agents, self.fg = [], []
+        started = []
+        out = self.start(["lane", "--kind", "pi", "--replace"], "wT:t1", started=started)
+        self.assertEqual(self.events, [("start", "lane")])
+        self.assertNotIn("replaced", out)
+
+    def test_dry_run_prints_the_pick_and_touches_nothing(self):
+        started = []
+        out = self.start(["lane", "--tier", "mid", "--secrets", "--replace", "--dry-run"], "wT:t1", started=started,
+                         usage=usage_json(claude=(99, 99), codex=3))
+        self.assertTrue(out["dry_run"])
+        self.assertEqual((out["provider"], out["kind"]), ("claude", "rpi"))
+        self.assertEqual(out["pane"]["agent"], {"agent": "rpi", "name": "old", "status": "working"})
+        self.assertEqual(out["pane"]["would_stop_pids"], [3734, 1914])
+        self.assertFalse(out["pane"]["at_shell_prompt"])
+        self.assertEqual((started, self.events), ([], []))
+
+    def test_own_tab_is_refused_even_with_no_agent_row(self):
+        env = dict(self.env, HERDR_TAB_ID="wT:t1", HERDR_WORKSPACE_ID="wT")
+        started = []
+        msg = self.refused(self.start, ["lane", "--kind", "pi"], "wT:t1", env=env, started=started, code="OWN_TAB")
+        self.assertIn("your own tab", msg)
+        self.assertEqual(started, [])
+        self.start(["lane", "--kind", "pi", "--replace"], "wT:t1", env=env, started=started)
+        self.assertEqual(started, [("lane", "pi", [])])
 
 class GrokKindTest(TierWorld):
     """--kind grok: herdr starts it natively. Same client block as agy; never a secret lane."""
