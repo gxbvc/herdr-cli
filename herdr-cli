@@ -30,7 +30,7 @@ Usage:
   herdr-cli tabs [--workspace ID|label]
   herdr-cli spawn <name> --workspace ID|label [--kind KIND] [--model M] [--cwd PATH] [--label TEXT] [--index N]
   herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [--replace] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kinds agy and grok: see below)
-  herdr-cli start <name> --tab TAB_ID --tier smart|mid|dumb [--secrets] [--replace] [-- AGENT_FLAGS...]   (picks provider, kind and model by tier: see below)
+  herdr-cli start <name> --tab TAB_ID --tier s|a|b|c [--secrets] [--replace] [-- AGENT_FLAGS...]   (aliases: smart=a, mid=b, dumb=c; picks provider, kind, model and effort by tier)
   herdr-cli send <tab|name> [--no-prefix] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
   herdr-cli read <tab|name> [--lines N] [--source SOURCE]
   herdr-cli wait <tab|name> [--until STATUS] [--timeout MS]
@@ -647,15 +647,42 @@ def guard_agy_send(target, agent=None):
                          block_code(kind))
 
 
-# ---- Tiers (card 6553): `start NAME --tab T --tier smart|mid|dumb` ----
+# ---- Tiers: `start NAME --tab T --tier s|a|b|c` (aliases: smart=a, mid=b, dumb=c) ----
 # tiers.toml (next to this script) holds one row per provider and tier. The picker keeps the rows the filters allow,
-# reads agent-usage-cli, and takes the provider with the most quota left. All of it is plain code; no LLM.
-TIERS = ("smart", "mid", "dumb")
+# reads agent-usage-cli, drains any tier-preferred specialist (e.g. grok on C tier) while above floor_pct, then takes
+# the provider with the most quota left. All of it is plain code; no LLM.
+TIERS = ("s", "a", "b", "c")
+TIER_ALIASES = {"smart": "a", "mid": "b", "dumb": "c"}
 TIERS_ENV = "HERDR_CLI_TIERS"
 USAGE_ENV = "HERDR_CLI_USAGE"
 ROW_FIELDS = ("provider", "tier", "model", "kind", "client_ok", "secret_guard")
+EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 ROW_KINDS = ("pi", "rpi", "agy", "grok")
 SECRET_KINDS = ("pi", "rpi")  # the kinds with a secret guard (pi's guard plugin, rpi-guarded)
+
+
+def normalize_tier(tier):
+    """Map canonical s|a|b|c or legacy smart|mid|dumb to canonical tier, or None."""
+    key = str(tier or "").strip().lower()
+    if key in TIERS:
+        return key
+    return TIER_ALIASES.get(key)
+
+
+def effort_flags(kind, effort, extra=()):
+    """CLI flags to pass `effort` for `kind`, or [] when unset or already overridden in `extra`."""
+    if not effort:
+        return []
+    override_flags = {"--thinking", "--effort", "--reasoning-effort"}
+    if any(arg in override_flags or any(arg.startswith(f + "=") for f in override_flags) for arg in extra):
+        return []
+    if kind in ("pi", "rpi"):
+        return ["--thinking", effort]
+    if kind == "grok":
+        return ["--reasoning-effort", effort]
+    if kind == "agy":
+        return ["--effort", effort]
+    return []
 
 
 def tiers_path():
@@ -676,15 +703,28 @@ def load_tiers(path=None):
     order = [str(name) for name in settings.get("order") or []]
     providers = data.get("providers") or {}
     rows = data.get("row") or []
+    prefer_first = {}
+    for raw_tier, names in (settings.get("prefer_first") or {}).items():
+        canon = normalize_tier(raw_tier)
+        if not canon or not isinstance(names, list) or any(str(n) not in order for n in names):
+            raise HerdrError(f"tier table {path}: invalid settings.prefer_first entry for {raw_tier}", "TIER_CONFIG")
+        prefer_first[canon] = [str(n) for n in names]
     seen = set()
     if not order or not rows or any(name not in providers for name in order):
         raise HerdrError(f"tier table {path}: needs settings.order, [providers.X] for each name in it, and rows", "TIER_CONFIG")
-    for row in rows:
+    normalized_rows = []
+    for raw_row in rows:
+        row = dict(raw_row)
         where = f"tier table {path}, row {row.get('provider')}/{row.get('tier')}"
         if any(field not in row for field in ROW_FIELDS):
             raise HerdrError(f"{where}: needs {', '.join(ROW_FIELDS)}", "TIER_CONFIG")
-        if row["tier"] not in TIERS or row["kind"] not in ROW_KINDS or row["provider"] not in order:
+        canon_tier = normalize_tier(row["tier"])
+        if not canon_tier or row["kind"] not in ROW_KINDS or row["provider"] not in order:
             raise HerdrError(f"{where}: unknown tier, kind or provider", "TIER_CONFIG")
+        row["tier"] = canon_tier
+        effort = row.get("effort")
+        if effort is not None and str(effort) not in EFFORTS:
+            raise HerdrError(f"{where}: unknown effort {effort!r}", "TIER_CONFIG")
         if not isinstance(row["client_ok"], bool) or not isinstance(row["secret_guard"], bool):
             raise HerdrError(f"{where}: client_ok and secret_guard must be true or false", "TIER_CONFIG")
         if row["secret_guard"] and row["kind"] not in SECRET_KINDS:
@@ -693,8 +733,9 @@ def load_tiers(path=None):
         if (row["provider"], row["tier"]) in seen:
             raise HerdrError(f"{where}: listed twice", "TIER_CONFIG")
         seen.add((row["provider"], row["tier"]))
-    return {"order": order, "floor": float(settings.get("floor_pct", 5)), "providers": providers, "rows": rows,
-            "secret_names": {str(n).lower() for n in settings.get("secret_names") or []}}
+        normalized_rows.append(row)
+    return {"order": order, "floor": float(settings.get("floor_pct", 5)), "providers": providers, "rows": normalized_rows,
+            "prefer_first": prefer_first, "secret_names": {str(n).lower() for n in settings.get("secret_names") or []}}
 
 
 def fetch_usage():
@@ -752,18 +793,24 @@ def provider_windows(cfg, providers):
     return found or None
 
 
-def rank_providers(rows, windows, order, floor):
-    """Best first. Group 0: has a number and at least `floor` % left, most left first. Group 1: no number (Fireworks, or
-    a provider whose usage cannot be read), by the fixed order. Group 2: a number below the floor, most left first.
-    Ties inside a group go by the fixed order."""
+def rank_providers(rows, windows, order, floor, prefer_first=()):
+    """Best first. Group 0: has a number and at least `floor` % left (providers in `prefer_first` come first in their
+    listed order so specialist/lower-ceiling subscriptions drain before higher-tier ones, then most left first).
+    Group 1: no number (Fireworks, or a provider whose usage cannot be read), by the fixed order. Group 2: a number
+    below the floor, most left first. Ties inside a group go by the fixed order."""
+    pref = list(prefer_first or ())
     entries = []
     for row in rows:
         found = windows.get(row["provider"])
         left = min(percent for _, percent in found) if found else None
         group = 1 if left is None else 0 if left >= floor else 2
-        entries.append({"provider": row["provider"], "model": row["model"], "kind": row["kind"], "left": left, "group": group,
-                        "windows": {name: percent for name, percent in found or []}, "order": order.index(row["provider"])})
-    entries.sort(key=lambda e: (e["group"], -(e["left"] or 0), e["order"]))
+        is_pref = group == 0 and row["provider"] in pref
+        pref_rank = (0, pref.index(row["provider"])) if is_pref else (1, 0)
+        entries.append({"provider": row["provider"], "model": row["model"], "kind": row["kind"],
+                        "effort": row.get("effort"), "left": left, "group": group, "preferred": is_pref,
+                        "pref_rank": pref_rank, "windows": {name: percent for name, percent in found or []},
+                        "order": order.index(row["provider"])})
+    entries.sort(key=lambda e: (e["group"], e["pref_rank"], -(e["left"] or 0), e["order"]))
     return entries
 
 
@@ -777,9 +824,12 @@ def describe_entry(entry, errors=None):
 
 def explain_pick(tier, entries, floor, errors=None):
     best = entries[0]
-    head = f"{tier}: {best['provider']} {best['model']}"
+    effort_note = f" ({best['effort']})" if best.get("effort") else ""
+    head = f"{tier}: {best['provider']} {best['model']}{effort_note}"
     if len(entries) == 1:
         reason = "the only provider the filters allow"
+    elif best["group"] == 0 and best.get("preferred"):
+        reason = f"preferred specialist for tier {tier} ({best['left']:g}% left, >= {floor:g}% floor; saves higher-tier subscriptions)"
     elif best["group"] == 0:
         second = entries[1]
         if second["group"] == 0 and second["left"] == best["left"]:
@@ -917,11 +967,13 @@ def secret_lane_reason(name, tab_id=None, secrets=False, workspace_label=None, e
 
 
 def choose_tier(tier, name, tab_id, cwd, secrets):
-    """Pick the provider and model for a tier. Returns {tier, provider, model, kind, why, compared, filters}."""
-    if tier not in TIERS:
-        raise HerdrError(f"--tier must be one of {', '.join(TIERS)}", "USAGE")
+    """Pick the provider, model and effort for a tier. Returns {tier, provider, model, effort, kind, why, compared, filters}."""
+    canon = normalize_tier(tier)
+    if not canon:
+        aliases = ", ".join(f"{k}={v}" for k, v in TIER_ALIASES.items())
+        raise HerdrError(f"--tier must be one of {', '.join(TIERS)} (aliases: {aliases})", "USAGE")
     table = load_tiers()
-    rows = [row for row in table["rows"] if row["tier"] == tier]
+    rows = [row for row in table["rows"] if row["tier"] == canon]
     filters = []
     in_client, client_why = client_project(cwd)
     if not in_client:
@@ -956,20 +1008,23 @@ def choose_tier(tier, name, tab_id, cwd, secrets):
         reasons = sorted(set(skipped.values()), key=list(skipped.values()).index)
         print(f"herdr-cli: --tier skips {', '.join(kinds)}: {'; '.join(reasons)}", file=sys.stderr)
     if not rows:
-        raise HerdrError(f"--tier {tier}: no provider is allowed here. " + "; ".join(filters), "TIER_NO_PROVIDER")
+        raise HerdrError(f"--tier {canon}: no provider is allowed here. " + "; ".join(filters), "TIER_NO_PROVIDER")
     note = None
     errors = {}
     windows = {}
     if len(rows) > 1:
         providers, errors, note = fetch_usage()
         windows = {row["provider"]: provider_windows(table["providers"][row["provider"]], providers) for row in rows}
-    entries = rank_providers(rows, windows, table["order"], table["floor"])
-    why = explain_pick(tier, entries, table["floor"], errors)
+    entries = rank_providers(rows, windows, table["order"], table["floor"], table.get("prefer_first", {}).get(canon, ()))
+    why = explain_pick(canon, entries, table["floor"], errors)
     if note:
         why += f". Note: {note}"
     best = entries[0]
-    return {"tier": tier, "provider": best["provider"], "model": best["model"], "kind": best["kind"], "why": why,
-            "compared": [{k: e[k] for k in ("provider", "model", "left", "windows")} for e in entries], "filters": filters}
+    result = {"tier": canon, "provider": best["provider"], "model": best["model"], "kind": best["kind"], "why": why,
+              "compared": [{k: e[k] for k in ("provider", "model", "left", "windows")} for e in entries], "filters": filters}
+    if best.get("effort"):
+        result["effort"] = best["effort"]
+    return result
 
 
 def cmd_workspaces(_args):
@@ -1096,7 +1151,8 @@ def cmd_start(args):
     picked = None
     if tier:
         picked = choose_tier(tier, name, tab_id, pane.get("cwd"), bool(secrets))
-        kind, extra = picked["kind"], ["--model", picked["model"], *extra]
+        kind = picked["kind"]
+        extra = ["--model", picked["model"], *effort_flags(kind, picked.get("effort"), extra), *extra]
     if kind in AGY_KINDS:
         check_agy_cwd(pane.get("cwd"), kind)
         ws_why = client_workspace_reason(tab_id, kind)
@@ -1108,7 +1164,7 @@ def cmd_start(args):
     start_on_pane(name, kind or "pi", pane["pane_id"], extra=extra)
     result = {"tab_id": tab_id, "name": name, "kind": kind or "pi"}
     if picked:
-        result.update({k: picked[k] for k in ("tier", "provider", "model", "why", "compared", "filters")})
+        result.update({k: picked[k] for k in ("tier", "provider", "model", "effort", "why", "compared", "filters") if k in picked})
     return emit_ok(result)
 
 

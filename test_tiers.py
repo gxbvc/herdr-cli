@@ -65,9 +65,16 @@ class TierTableTest(unittest.TestCase):
     def test_shipped_table_has_every_provider_and_tier(self):
         table = MOD.load_tiers()
         self.assertEqual(table["order"], ORDER)
+        self.assertEqual(table["prefer_first"], {"c": ["grok"]})
         pairs = {(r["provider"], r["tier"]) for r in table["rows"]}
-        # grok has no dumb row (Overseer, Nov 24: build-fast is the 4.7 model at 2x the token rate)
-        self.assertEqual(pairs, {(p, t) for p in ORDER for t in MOD.TIERS} - {("grok", "dumb")})
+        expected = {
+            ("claude", "s"), ("claude", "a"), ("claude", "b"), ("claude", "c"),
+            ("codex", "s"), ("codex", "a"), ("codex", "b"), ("codex", "c"),
+            ("agy", "s"), ("agy", "a"), ("agy", "b"), ("agy", "c"),
+            ("grok", "c"),
+            ("fireworks", "b"), ("fireworks", "c"),
+        }
+        self.assertEqual(pairs, expected)
         self.assertFalse(any("build-fast" in r["model"] for r in table["rows"]))
 
     def test_kinds_client_ok_and_secret_guard_follow_the_rules(self):
@@ -338,47 +345,77 @@ class TierWorld(unittest.TestCase):
 
 class TierStartTest(TierWorld):
     def test_tier_picks_the_provider_with_most_quota_and_starts_it(self):
+        # default usage: grok 100, agy 93/98, codex 92; grok is C-only, so B/mid picks agy Hydrogen XHigh
         started = []
         out = self.start(["lane", "--tier", "mid"], "wT:t1", started=started)
-        self.assertEqual(started, [("lane", "grok", ["--model", "grok-4.6"])])
-        self.assertEqual((out["kind"], out["provider"], out["model"], out["tier"]), ("grok", "grok", "grok-4.6", "mid"))
-        self.assertIn("grok 100% left", out["why"])
+        self.assertEqual(started, [("lane", "agy", ["--model", "gemini-4-hydrogen-xhigh"])])
+        self.assertEqual((out["kind"], out["provider"], out["model"], out["tier"]), ("agy", "agy", "gemini-4-hydrogen-xhigh", "b"))
+        self.assertIn("agy 93% left", out["why"])
         self.assertIn("codex 92% left", out["why"])
-        self.assertEqual([c["provider"] for c in out["compared"]][:3], ["grok", "agy", "codex"])
+        self.assertEqual([c["provider"] for c in out["compared"]][:2], ["agy", "codex"])
 
-    def test_each_tier_uses_its_own_model_row(self):
-        # default usage: grok 100, agy 93/98, codex 92; grok has no dumb row, so dumb goes to agy Hydrogen
-        for tier, model in (("smart", "grok-4.7"), ("mid", "grok-4.6"), ("dumb", "gemini-4-hydrogen-medium")):
+    def test_each_tier_uses_its_own_model_row_and_aliases(self):
+        # default usage: grok 100, agy 93/98, codex 92; s/a/b go to agy, c/dumb drains grok first
+        cases = (
+            ("s", "agy", ["--model", "gemini-4-neon-xhigh"]),
+            ("a", "agy", ["--model", "gemini-4-neon-high"]),
+            ("smart", "agy", ["--model", "gemini-4-neon-high"]),
+            ("b", "agy", ["--model", "gemini-4-hydrogen-xhigh"]),
+            ("mid", "agy", ["--model", "gemini-4-hydrogen-xhigh"]),
+            ("c", "grok", ["--model", "grok-4.7", "--reasoning-effort", "high"]),
+            ("dumb", "grok", ["--model", "grok-4.7", "--reasoning-effort", "high"]),
+        )
+        for tier, kind, extra in cases:
             started = []
             self.start(["lane", "--tier", tier], "wT:t1", started=started)
-            self.assertEqual(started[0][2], ["--model", model])
+            self.assertEqual(started[0][1:], (kind, extra), tier)
 
-    def test_rpi_pick_passes_the_provider_slash_model_to_the_guarded_launcher(self):
+    def test_c_tier_drains_grok_first_even_when_claude_and_agy_have_more_quota(self):
+        started = []
+        usage = usage_json(codex=90, grok=25, agy=(95, 95))
+        usage["claude"] = collector_claude(95)
+        out = self.start(["lane", "--tier", "c"], "wT:t1", usage=usage, started=started)
+        self.assertEqual((out["provider"], out["model"], out["effort"]), ("grok", "grok-4.7", "high"))
+        self.assertEqual(started, [("lane", "grok", ["--model", "grok-4.7", "--reasoning-effort", "high"])])
+        self.assertIn("preferred specialist", out["why"])
+
+    def test_c_tier_falls_off_grok_when_grok_is_below_floor(self):
+        started = []
+        usage = usage_json(codex=50, grok=3, agy=(80, 80))
+        usage["claude"] = collector_claude(70)
+        out = self.start(["lane", "--tier", "c"], "wT:t1", usage=usage, started=started)
+        self.assertEqual((out["provider"], out["model"]), ("agy", "gemini-3.8-flash-high"))
+
+    def test_rpi_pick_passes_the_provider_slash_model_and_thinking_effort(self):
         started = []
         usage = usage_json(codex=95, grok=10, agy=(20, 20))
-        out = self.start(["lane", "--tier", "smart"], "wT:t1", usage=usage, started=started)
-        self.assertEqual(started, [("lane", "rpi", ["--model", "cliproxy-codex/gpt-6-astra"])])
-        self.assertEqual(out["kind"], "rpi")
+        out = self.start(["lane", "--tier", "a"], "wT:t1", usage=usage, started=started)
+        self.assertEqual(started, [("lane", "rpi", ["--model", "cliproxy-codex/gpt-6.2-astra", "--thinking", "high"])])
+        self.assertEqual((out["kind"], out["effort"]), ("rpi", "high"))
 
-    def test_start_tier_sees_claudes_collector_number(self):
+    def test_start_tier_sees_claudes_collector_number_and_passes_effort(self):
         started = []
-        usage = usage_json(codex=70, grok=60, agy=(65, 65))
+        usage = usage_json(codex=70, grok=100, agy=(65, 65))
         usage["claude"] = collector_claude(76)
-        out = self.start(["lane", "--tier", "mid"], "wT:t1", usage=usage, started=started)
-        self.assertEqual(started, [("lane", "rpi", ["--model", "cliproxy/claude-sonnet-5-5"])])
+        out = self.start(["lane", "--tier", "b"], "wT:t1", usage=usage, started=started)
+        self.assertEqual(started, [("lane", "rpi", ["--model", "cliproxy/claude-sonnet-5-5", "--thinking", "xhigh"])])
         self.assertIn("claude 76% left (week 76%)", out["why"])
         self.assertNotIn("claude no usage data", out["why"])
 
     def test_agy_pick_runs_agy_with_its_model(self):
         started = []
-        usage = usage_json(codex=20, grok=10, agy=(99, 99))
-        self.start(["lane", "--tier", "mid"], "wT:t1", usage=usage, started=started)
+        usage = usage_json(codex=20, grok=100, agy=(99, 99))
+        self.start(["lane", "--tier", "a"], "wT:t1", usage=usage, started=started)
         self.assertEqual(started, [("lane", "agy", ["--model", "gemini-4-neon-high"])])
 
-    def test_passthrough_flags_after_dashdash_are_kept_after_the_model(self):
+    def test_passthrough_flags_after_dashdash_are_kept_and_override_effort(self):
         started = []
-        self.start(["lane", "--tier", "dumb", "--", "--effort", "low"], "wT:t1", started=started)
-        self.assertEqual(started[0][2], ["--model", "gemini-4-hydrogen-medium", "--effort", "low"])
+        self.start(["lane", "--tier", "c", "--", "--effort", "low"], "wT:t1", started=started)
+        self.assertEqual(started[0][2], ["--model", "grok-4.7", "--effort", "low"])
+        started = []
+        usage = usage_json(codex=95, agy=(10, 10))
+        self.start(["lane", "--tier", "a", "--", "--thinking", "max"], "wT:t1", usage=usage, started=started)
+        self.assertEqual(started[0][2], ["--model", "cliproxy-codex/gpt-6.2-astra", "--thinking", "max"])
 
     def test_missing_usage_data_everywhere_uses_the_fixed_order(self):
         started = []
@@ -434,7 +471,7 @@ class TierFilterTest(TierWorld):
             self.assertIn("git worktree of client project", msg)
 
     def test_outside_a_client_project_all_providers_stay(self):
-        out = self.start(["lane", "--tier", "mid"], "wT:t1")
+        out = self.start(["lane", "--tier", "c"], "wT:t1")
         self.assertEqual(out["filters"], [])
         self.assertEqual(len(out["compared"]), 5)
 
@@ -500,7 +537,7 @@ class TierFilterTest(TierWorld):
         self.assertIn("leftmost", out["filters"][0])
 
     def test_a_lane_in_a_manager_workspace_is_not(self):
-        out = self.start(["anything", "--tier", "mid"], "wM:t2")
+        out = self.start(["anything", "--tier", "c"], "wM:t2")
         self.assertEqual(out["filters"], [])
         self.assertEqual(out["provider"], "grok")
 
@@ -601,16 +638,16 @@ class ProductionAppTest(TierWorld):
         self.assertEqual(out["provider"], "codex")
 
     def test_folder_without_deploy_file_keeps_all_and_prints_nothing(self):
-        out = self.start(["lane", "--tier", "mid"], "wT:t1")
+        out = self.start(["lane", "--tier", "c"], "wT:t1")
         self.assertEqual(out["provider"], "grok")
         self.assertEqual(self.stderr.getvalue(), "")
 
     def test_client_and_secret_skips_print_one_line_too(self):
-        self.start(["lane", "--tier", "mid"], "wA:t2", cwd=self.projects / "acme")
+        self.start(["lane", "--tier", "c"], "wA:t2", cwd=self.projects / "acme")
         lines = self.stderr.getvalue().splitlines()
         self.assertEqual(len(lines), 1)
         self.assertIn("skips agy, grok: client project", lines[0])
-        self.start(["lane", "--tier", "mid", "--secrets"], "wT:t1")
+        self.start(["lane", "--tier", "c", "--secrets"], "wT:t1")
         self.assertIn("skips agy, grok: secret lane (--secrets was passed)", self.stderr.getvalue())
 
     def test_rpi_pick_prints_nothing_when_nothing_is_skipped(self):
@@ -812,7 +849,7 @@ class GrokKindTest(TierWorld):
         self.assertTrue([c for c in self.calls if c[:2] == ["agent", "prompt"]])
 
     def test_help_names_tier_and_grok(self):
-        for text in ("--tier smart|mid|dumb", "grok = the Grok CLI", "tiers.toml", "keeps only pi/rpi rows", "TIER_NO_PROVIDER"):
+        for text in ("--tier s|a|b|c", "grok = the Grok CLI", "tiers.toml", "keeps only pi/rpi rows", "TIER_NO_PROVIDER"):
             self.assertIn(text, MOD.USAGE)
 
 

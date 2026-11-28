@@ -1,33 +1,39 @@
-# herdr-cli tier table (Christian, card 6553). `herdr-cli start NAME --tab T --tier smart|mid|dumb` reads this file.
+# herdr-cli tier table. `herdr-cli start NAME --tab T --tier s|a|b|c` (aliases: smart=a, mid=b, dumb=c).
+# Grounded in Artificial Analysis Intelligence Index v5 (https://artificialanalysis.ai/, checked 2026-11-28).
 # One row = one provider at one tier. Fields:
-#   model         the model id as the kind takes it (rpi: provider/id from ~/.rpi/agent/models.json; agy and grok: the CLI's id)
+#   model         the model id as the kind takes it (rpi: provider/id from ~/.rpi/agent/models.json; agy and grok: CLI id)
+#   effort        optional reasoning effort (rpi/pi: --thinking; grok: --reasoning-effort; agy encodes effort in model id)
 #   kind          rpi (the guarded rpi launcher), agy, or grok
-#   client_ok     true = may run in a client project. Today Claude, Codex and Fireworks (Codex since its ChatGPT training setting went off, Nov 24; Security card B). When Security's terms table
-#                 clears another provider, change that provider's rows to true (one line each). Nothing else changes.
+#   client_ok     true = may run in a client project. Today Claude, Codex and Fireworks (Codex since ChatGPT training went off).
+#                 When Security's terms table clears another provider for client work, change its rows to true.
 #   secret_guard  true = the tool has a secret guard, so it may run lanes that handle secrets. Only pi and rpi kinds
 #                 (agy and the Grok CLI have no guard). The loader refuses a row that breaks this.
-# Model ids checked 2026-11-24: `rpi --list-models`, `agy models`, `grok models`, ~/dotfiles/docs/models.md.
+# Tiers (by AA v5 intelligence band; failover and quota picks stay inside the requested tier so a smart job never drops to a dumb model):
+#   s     (AA 61-65) peak judgment, hardest architecture, two-model plan critiques
+#   a     (AA 57-61, alias: smart) managers, hard coding, debugging, complex plans
+#   b     (AA 46-55, alias: mid) everyday coding, PRs, routine implementation
+#   c     (AA 27-37, alias: dumb) scouts, triage, research, mechanical edits, bulk extraction
 
 [settings]
 # Tie break, and the place of providers with no usage number. Lower index wins a tie.
-#  - codex, grok, agy first: their own subscriptions, so they take load off Anthropic (heavily used, models.md).
-#  - claude fourth: agent-usage-cli reads Claude from the claude CLI, and when that login fails (as on this Mac, Nov 24)
-#    from the local usage collector (one cliproxy Claude account, the one with the most left by default, since cliproxy fails over). With a number it
-#    ranks like the others and loses a tie to codex, grok and agy. With no number (collector down) it sits in the
-#    "no usage data" group.
-#  - fireworks last: pay per token, no quota to read. It has no number, so it comes after every provider that has a
-#    number and quota left, and before a provider whose quota is nearly gone. It is the paid last resort.
+#  - codex, grok, agy first: their own subscriptions, taking load off Anthropic.
+#  - claude fourth: agent-usage-cli reads Claude from the claude CLI, else the local usage collector.
+#  - fireworks last: pay per token, no quota to read (Group 2: used only after subscriptions).
 order = ["codex", "grok", "agy", "claude", "fireworks"]
 # A provider whose tightest window has less than this % left is treated as used up: it is picked only when no
 # provider with quota left (or without a number) is available.
 floor_pct = 5
 # Tab names that always count as a secret lane, on top of every manager agent name and HQ role tab in managers.yml.
-# These are the HQ roles herdr-cli cannot always read from the file (Security, Poller, Ricky's Assistant and the like).
 secret_names = ["overseer", "gxbot", "intake", "imessage", "gmail", "outlook", "printer", "ricky", "security", "poller"]
 
+[settings.prefer_first]
+# Drain specialist subscriptions before multi-tier subscriptions when they have at least floor_pct left.
+# Grok only qualifies for C tier (AA 35.2), so C-tier work burns Grok credits first before touching Claude Haiku, Codex, or agy.
+c = ["grok"]
+
 # How to read each provider's usage from agent-usage-cli. `usage` is the provider key in its JSON ("" = no usage data).
-# Windows read: Claude five_hour + seven_day; Codex primary + secondary (whatever it reports); Grok the weekly
-# remainingPercent; agy `usage_group` five_hour + seven_day. The tightest window (least % left) is the provider's number.
+# Windows read: Claude five_hour + seven_day; Codex primary + secondary; Grok weekly remainingPercent;
+# agy `usage_group` five_hour + seven_day. The tightest window (least % left) is the provider's number.
 [providers.claude]
 usage = "claude"
 [providers.codex]
@@ -42,142 +48,158 @@ usage = ""   # pay per token: nothing to read
 
 # ---- Claude through cliproxy (rpi) ----
 
-# Claude smart: Opus 5.5. Fable 5.2 is above it, but models.md keeps Fable for the oracle role (costs more).
+# Claude S (AA 64.8): Fable 5.2 at max thinking.
 [[row]]
 provider = "claude"
-tier = "smart"
+tier = "s"
+model = "cliproxy/claude-fable-5-2"
+effort = "max"
+kind = "rpi"
+client_ok = true
+secret_guard = true
+
+# Claude A / smart (AA 57.5): Opus 5.5 at xhigh thinking (high drops to 51.8; xhigh stays firmly A-tier without max TTFT).
+[[row]]
+provider = "claude"
+tier = "a"
 model = "cliproxy/claude-opus-5-5"
+effort = "xhigh"
 kind = "rpi"
 client_ok = true
 secret_guard = true
 
-# Claude mid: Sonnet 5.5 (models.md workhorse, 1M context).
+# Claude B / mid (AA 49.9): Sonnet 5.5 at xhigh thinking (high drops to 41.5; xhigh is the B-tier sweet spot).
 [[row]]
 provider = "claude"
-tier = "mid"
+tier = "b"
 model = "cliproxy/claude-sonnet-5-5"
+effort = "xhigh"
 kind = "rpi"
 client_ok = true
 secret_guard = true
 
-# Claude dumb: Haiku 5.5 (in the rpi cliproxy list; pi's list has no Haiku).
+# Claude C / dumb (AA 34.6): Haiku 5.5 at xhigh thinking (used only when Grok is ineligible or exhausted).
 [[row]]
 provider = "claude"
-tier = "dumb"
+tier = "c"
 model = "cliproxy/claude-haiku-5-5"
+effort = "xhigh"
 kind = "rpi"
 client_ok = true
 secret_guard = true
 
 # ---- Codex through cliproxy (rpi) ----
 
-# Codex smart ("astra"): gpt-6-astra, the models.md Smart pick for hard judgment.
+# Codex S (AA 61.8): GPT-6.2 Astra at xhigh thinking.
 [[row]]
 provider = "codex"
-tier = "smart"
-model = "cliproxy-codex/gpt-6-astra"
+tier = "s"
+model = "cliproxy-codex/gpt-6.2-astra"
+effort = "xhigh"
 kind = "rpi"
-client_ok = true  # ChatGPT 'Improve the model for everyone' OFF since 2026-11-24 16:3x (read back; Security's card B condition)
+client_ok = true
 secret_guard = true
 
-# Codex mid ("sol"): gpt-6-sol, the models.md Codex workhorse. gpt-6.2-sol is newer in the list, but the docs pin gpt-6-sol.
+# Codex A / smart (AA 60.3): GPT-6.2 Astra at high thinking.
 [[row]]
 provider = "codex"
-tier = "mid"
-model = "cliproxy-codex/gpt-6-sol"
+tier = "a"
+model = "cliproxy-codex/gpt-6.2-astra"
+effort = "high"
 kind = "rpi"
-client_ok = true  # ChatGPT 'Improve the model for everyone' OFF since 2026-11-24 16:3x (read back; Security's card B condition)
+client_ok = true
 secret_guard = true
 
-# Codex dumb ("luna"): gpt-6-luna, the models.md Codex cheap pick.
+# Codex B / mid (AA 54.8): GPT-6.2 Sol at high thinking (+10.7 pts over older gpt-6-sol).
 [[row]]
 provider = "codex"
-tier = "dumb"
+tier = "b"
+model = "cliproxy-codex/gpt-6.2-sol"
+effort = "high"
+kind = "rpi"
+client_ok = true
+secret_guard = true
+
+# Codex C / dumb (AA 27.9): GPT-6 Luna at max thinking.
+[[row]]
+provider = "codex"
+tier = "c"
 model = "cliproxy-codex/gpt-6-luna"
+effort = "max"
 kind = "rpi"
-client_ok = true  # ChatGPT 'Improve the model for everyone' OFF since 2026-11-24 16:3x (read back; Security's card B condition)
+client_ok = true
 secret_guard = true
 
-# ---- Gemini through agy (consumer terms: personal and GXB-internal only; no secret guard) ----
+# ---- Gemini through agy (consumer terms; no secret guard; effort is encoded in model id) ----
 
-# agy smart: Gemini 4 Carbon, Google's pick "for your deepest long-horizon projects" (Antigravity blog, Nov 18). High thinking.
+# agy S (AA 61.5): Gemini 4 Neon XHigh (beats Carbon High at 1.5x speed).
 [[row]]
 provider = "agy"
-tier = "smart"
-model = "gemini-4-carbon-high"
+tier = "s"
+model = "gemini-4-neon-xhigh"
 kind = "agy"
 client_ok = false
 secret_guard = false
 
-# agy mid: Gemini 4 Neon, the "sweet spot" (AA index 61 at xhigh, 32% cheaper per task than Carbon at high). High thinking.
+# agy A / smart (AA 59.8): Gemini 4 Neon High (matches Carbon High at 1.5x speed).
 [[row]]
 provider = "agy"
-tier = "mid"
+tier = "a"
 model = "gemini-4-neon-high"
 kind = "agy"
 client_ok = false
 secret_guard = false
 
-# agy dumb: Gemini 4 Hydrogen, "rapid everyday execution" (the executor Google pairs with Neon). Medium thinking.
-# The older fast model is gemini-3.8-flash-medium; swap it in here if Hydrogen eats quota too fast.
+# agy B / mid (AA 54.1): Gemini 4 Hydrogen XHigh (matches Sonnet 5.5 max at ~196 tok/s).
 [[row]]
 provider = "agy"
-tier = "dumb"
-model = "gemini-4-hydrogen-medium"
+tier = "b"
+model = "gemini-4-hydrogen-xhigh"
 kind = "agy"
 client_ok = false
 secret_guard = false
 
-# ---- Grok CLI (no secret guard; consumer subscription) ----
+# agy C / dumb (AA 30.7): Gemini 3.8 Flash High.
+[[row]]
+provider = "agy"
+tier = "c"
+model = "gemini-3.8-flash-high"
+kind = "agy"
+client_ok = false
+secret_guard = false
 
-# Grok smart ("heavy"): grok-4.7, the CLI default and its latest frontier model.
+# ---- Grok CLI (consumer subscription; no secret guard) ----
+
+# Grok C / dumb (AA 35.2): grok-4.7 at high effort. Demoted out of S/A/B (scores alongside Haiku 5.5, not Opus/Neon);
+# drained first on C-tier work via settings.prefer_first.c so Anthropic Haiku quota is preserved for higher tiers.
+# Never include grok-4.7-build-fast (2x token burn for same model).
 [[row]]
 provider = "grok"
-tier = "smart"
+tier = "c"
 model = "grok-4.7"
+effort = "high"
 kind = "grok"
 client_ok = false
 secret_guard = false
 
-# Grok mid: grok-4.6 (the older flagship; models.md used it as the subagent default).
-[[row]]
-provider = "grok"
-tier = "mid"
-model = "grok-4.6"
-kind = "grok"
-client_ok = false
-secret_guard = false
+# ---- Fireworks through cliproxy (rpi; plain chat completions, zero retention route) ----
+# No S or A row: open models on Fireworks top out at B tier (Kimi K3.1 Pro, AA 46.6), so S/A never silently downgrade.
 
-# Grok has NO dumb row (Overseer, Nov 24): grok-4.7-build-fast is the same 4.7 model on faster servers at about 2x the
-# token rate, so it burns subscription quota faster; the grok CLI has no small model (4.5 is older, not cheaper).
-# Keep build-fast out of every tier unless someone asks for speed. Dumb picks agy Hydrogen or Codex Luna instead.
-
-# ---- Fireworks through cliproxy (rpi; plain chat completions, zero retention route in models.md) ----
-
-# Fireworks big: Kimi K3. Costs the most per token (models.md: more than everything else together on 2026-11-12),
-# so it is the last resort even among Fireworks rows.
+# Fireworks B / mid (AA 46.6): Kimi K3.1 Pro (only open-weight model in B tier; paid overflow when subscriptions are spent).
 [[row]]
 provider = "fireworks"
-tier = "smart"
-model = "cliproxy-fireworks/kimi-k3"
+tier = "b"
+model = "cliproxy-fireworks/kimi-k3p1-pro"
 kind = "rpi"
 client_ok = true
 secret_guard = true
 
-# Fireworks mid: GLM 5.3 (full size, same family as the flash model, approved id in models.md).
+# Fireworks C / dumb (AA 32.4): DeepSeek V4.1 Flash 1017 at max thinking (190 tok/s; strictly dominates GLM 5.3 Flash).
 [[row]]
 provider = "fireworks"
-tier = "mid"
-model = "cliproxy-fireworks/glm-5p3"
-kind = "rpi"
-client_ok = true
-secret_guard = true
-
-# Fireworks flash: GLM 5.3 Flash (AA 42, $0.15/$0.50; the cheap and private default in models.md).
-[[row]]
-provider = "fireworks"
-tier = "dumb"
-model = "cliproxy-fireworks/glm-5p3-flash"
+tier = "c"
+model = "cliproxy-fireworks/deepseek-v4p1-flash-1017"
+effort = "max"
 kind = "rpi"
 client_ok = true
 secret_guard = true
