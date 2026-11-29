@@ -508,6 +508,13 @@ KIND_REASON = {
     "grok": "the Grok CLI runs on a consumer subscription with no secret guard: personal and GXB-internal work only",
 }
 MANAGERS_ENV = "HERDR_CLI_MANAGERS"
+# Kinds turned off entirely: start/spawn refuse them and --tier never picks their rows.
+# agy (Christian, Nov 29): Google treats other agents driving a personal Antigravity login as a terms breach and has
+# suspended accounts for it. Off until Christian sets up an isolated Google account for it (Misc).
+DISABLED_KINDS = {
+    "agy": "agy is turned off (Christian, Nov 29): driving his personal Antigravity login from other agents can get his "
+           "Google account suspended. Use pi/rpi (herdr-cli spawn --tier). Ask Misc before turning it back on",
+}
 PROJECTS_ENV = "HERDR_CLI_PROJECTS"
 
 
@@ -992,7 +999,7 @@ def choose_tier(tier, name, tab_id, cwd, secrets):
         aliases = ", ".join(f"{k}={v}" for k, v in TIER_ALIASES.items())
         raise HerdrError(f"--tier must be one of {', '.join(TIERS)} (aliases: {aliases})", "USAGE")
     table = load_tiers()
-    rows = [row for row in table["rows"] if row["tier"] == canon]
+    rows = [row for row in table["rows"] if row["tier"] == canon and row["kind"] not in DISABLED_KINDS]
     filters = []
     in_client, client_why = client_project(cwd)
     if not in_client:
@@ -1196,6 +1203,8 @@ def cmd_spawn(args):
 
 def refuse_no_guard_kind(kind, name, tab_id, secrets, workspace_label=None):
     """grok never runs a secret lane (no secret guard, Security). agy refuses an explicit --secrets."""
+    if kind in DISABLED_KINDS:
+        raise HerdrError(f"{kind} refused: {DISABLED_KINDS[kind]}", "KIND_DISABLED")
     if kind == "agy" and secrets:
         raise HerdrError("agy refused: --secrets was passed, and agy has no secret guard", block_code(kind))
     if kind == "grok":

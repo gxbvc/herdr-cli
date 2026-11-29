@@ -18,6 +18,8 @@ LOADER = importlib.machinery.SourceFileLoader("herdrcli_tiers", str(Path(__file_
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 MOD = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(MOD)
+REAL_DISABLED = dict(MOD.DISABLED_KINDS)
+MOD.DISABLED_KINDS = {}  # most tests cover agy itself; DisabledKinds below checks the real off switch
 
 ORDER = ["codex", "grok", "agy", "claude", "fireworks"]
 
@@ -448,6 +450,23 @@ class TierStartTest(TierWorld):
         usage = usage_json(codex=20, grok=100, agy=(99, 99))
         self.start(["lane", "--tier", "a"], "wT:t1", usage=usage, started=started)
         self.assertEqual(started, [("lane", "agy", ["--model", "gemini-4-neon-high"])])
+
+    def test_disabled_agy_is_never_picked_even_with_the_most_quota(self):
+        """Christian, Nov 29: agy is off. With the real switch on, --tier a never starts agy, even with the most quota."""
+        self.assertIn("agy", REAL_DISABLED)
+        started = []
+        usage = usage_json(codex=20, grok=100, agy=(99, 99))
+        with patch.object(MOD, "DISABLED_KINDS", REAL_DISABLED):
+            self.start(["lane", "--tier", "a"], "wT:t1", usage=usage, started=started)
+        self.assertTrue(started)
+        self.assertNotEqual(started[0][1], "agy")
+
+    def test_disabled_agy_explicit_kind_is_refused_and_nothing_starts(self):
+        with patch.object(MOD, "DISABLED_KINDS", REAL_DISABLED):
+            with self.assertRaises(MOD.HerdrError) as caught:
+                MOD.refuse_no_guard_kind("agy", "lane", "wT:t1", False)
+        self.assertEqual(caught.exception.code, "KIND_DISABLED")
+        self.assertIn("turned off", str(caught.exception))
 
     def test_passthrough_flags_after_dashdash_are_kept_and_override_effort(self):
         started = []

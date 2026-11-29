@@ -15,6 +15,7 @@ LOADER = importlib.machinery.SourceFileLoader("agentscli", str(Path(__file__).wi
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 MOD = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(MOD)
+MOD.DISABLED_KINDS = {}  # these tests cover agy itself; test_tiers.DisabledKinds checks the real off switch
 
 
 class PromptArgvTest(unittest.TestCase):

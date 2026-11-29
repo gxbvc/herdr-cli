@@ -130,7 +130,7 @@ kind = "rpi"
 client_ok = true
 secret_guard = true
 
-# ---- Gemini through agy (consumer terms; no secret guard; effort is encoded in model id) ----
+# ---- Gemini through agy: OFF since Nov 29 (herdr-cli DISABLED_KINDS; Christian: account-suspension risk). Rows kept for later. ----
 
 # agy S (AA 61.5): Gemini 4 Neon XHigh (beats Carbon High at 1.5x speed).
 [[row]]
