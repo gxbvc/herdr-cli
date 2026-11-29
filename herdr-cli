@@ -767,7 +767,10 @@ def fetch_usage():
     """(providers, errors, note) from `agent-usage-cli`. Never raises: a failure means no numbers, with a note."""
     binary = os.environ.get(USAGE_ENV) or "agent-usage-cli"
     try:
-        done = subprocess.run([binary], capture_output=True, text=True, timeout=90, check=False)
+        # Ask only for providers that are not turned off: agent-usage-cli's agy reader runs `agy -p /usage` (Nov 29).
+        wanted = [p for p in ("claude", "codex", "grok", "agy") if p not in DISABLED_KINDS]
+        done = subprocess.run([binary, "--provider", ",".join(wanted)], capture_output=True, text=True, timeout=90,
+                              check=False)
         data = json.loads(done.stdout)["data"]
         errors = {e.get("provider"): e.get("message") or e.get("code") for e in data.get("errors") or []}
         return data.get("providers") or {}, errors, None
