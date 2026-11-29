@@ -1500,7 +1500,8 @@ def cmd_send(args):
     args, skip = take_flag(args, "--no-prefix")
     args, text = read_prompt(args)
     if not text:
-        raise HerdrError("prompt text is empty", "USAGE")
+        raise HerdrError("prompt text is empty. Usage: herdr-cli send <tab|name> \"TEXT\" (or --file PATH); "
+                         "herdr-cli send --help shows every flag", "USAGE")
     if not skip:
         text = sender_prefix(text) + text
     agent = target_agent(target)
@@ -1562,7 +1563,8 @@ def cmd_ask(args):
     args, skip = take_flag(args, "--no-prefix")
     args, text = read_prompt(args)
     if not text:
-        raise HerdrError("prompt text is empty", "USAGE")
+        raise HerdrError("prompt text is empty. Usage: herdr-cli ask <tab|name> \"TEXT\" (or --file PATH); "
+                         "herdr-cli ask --help shows every flag", "USAGE")
     if not skip:
         text = sender_prefix(text) + text
     guard_agy_send(target)
