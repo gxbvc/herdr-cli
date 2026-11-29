@@ -707,6 +707,8 @@ class BusyPaneTest(TierWorld):
             msg = self.refused(self.start, ["lane", "--kind", kind], "wT:t1", started=started, code="PANE_BUSY")
             self.assertIn("already runs pi agent boss", msg)
             self.assertIn("--replace", msg)
+            self.assertIn("--dry-run", msg)
+            self.assertIn("new tab", msg)
             self.assertEqual(started, [])
 
     def test_busy_pane_is_refused_with_tier_too(self):
@@ -978,8 +980,144 @@ class GrokKindTest(TierWorld):
         self.assertTrue([c for c in self.calls if c[:2] == ["agent", "prompt"]])
 
     def test_help_names_tier_and_grok(self):
-        for text in ("--tier s|a|b|c", "grok = the Grok CLI", "tiers.toml", "keeps only pi/rpi rows", "TIER_NO_PROVIDER"):
+        for text in ("--tier s|a|b|c", "grok = the Grok CLI", "tiers.toml", "keeps only pi/rpi rows", "TIER_NO_PROVIDER",
+                     "herdr-cli spawn <name> --workspace ID|label --tier s|a|b|c"):
             self.assertIn(text, MOD.USAGE)
+
+
+class SpawnTierTest(TierWorld):
+    """spawn --tier creates the tab with no auto-start, stops any herdr auto-start safely, picks and starts the tier."""
+
+    def spawn(self, argv, ws="wT", cwd=None, usage=None, env=None, auto_start=False, delayed_auto_start=False,
+              ignores_term=False, row_lingers=False):
+        self.cwd = cwd or self.tools
+        self.events = []
+        self.calls = []
+        self.ignores_term = ignores_term
+        self.row_lingers = row_lingers
+        self.agents = []
+        self.fg = []
+        created_tab = {"tab_id": f"{ws}:t99", "label": argv[0]}
+        self.TABS = {k: list(v) for k, v in self.TABS.items()}
+        self.TABS[ws].append((created_tab["tab_id"], argv[0]))
+        started = []
+        providers = usage_json(codex=92, grok=100, agy=(93, 98)) if usage is None else usage
+        state = {"created": False, "prompt_checks": 0}
+
+        def fake_herdr(args, timeout=None):
+            self.calls.append(list(args))
+            if args[:2] == ["tab", "create"]:
+                state["created"] = True
+                if auto_start:
+                    self.agents = [{"pane_id": "p99", "tab_id": created_tab["tab_id"], "agent": "pi", "name": None}]
+                    self.fg = [{"pid": 710, "name": "node", "argv0": "pi"}]
+                elif delayed_auto_start:
+                    self.fg = [{"pid": 711, "name": "node", "argv0": "pi"}]
+                return {"tab": created_tab, "root_pane": {"pane_id": "p99", "cwd": str(self.cwd)}}
+            if args[:2] == ["pane", "process-info"]:
+                state["prompt_checks"] += 1
+                if delayed_auto_start and not self.agents and state["prompt_checks"] >= 1:
+                    self.agents = [{"pane_id": "p99", "tab_id": created_tab["tab_id"], "agent": "pi", "name": None}]
+                return {"process_info": {"pane_id": "p99", "shell_pid": self.SHELL,
+                        "foreground_process_group_id": self.fg[-1]["pid"] if self.fg else self.SHELL,
+                        "foreground_processes": self.fg or [{"pid": self.SHELL, "name": "zsh"}]}}
+            if args[:2] == ["pane", "release-agent"] and args[2] == "p99":
+                self.agents = []
+                return {}
+            return self.fake_herdr(args, timeout=timeout)
+
+        def fake_signal(pid, sig):
+            self.events.append(("signal", pid, sig))
+            if self.ignores_term:
+                return
+            self.fg = [p for p in self.fg if p["pid"] != pid]
+            if not self.fg and not self.row_lingers:
+                self.agents = [a for a in self.agents if a.get("pane_id") != "p99"]
+
+        def fake_start(name, kind, pane_id, **kw):
+            self.events.append(("start", name, kind))
+            started.append((name, kind, kw.get("extra")))
+
+        self.stderr = io.StringIO()
+        moves = []
+        with patch.dict(MOD.os.environ, self.env if env is None else env, clear=True), \
+             patch.object(MOD.sys, "stderr", self.stderr), \
+             patch.object(MOD, "herdr", side_effect=fake_herdr), \
+             patch.object(MOD, "pane_for_tab", return_value={"pane_id": "p99", "cwd": str(self.cwd)}), \
+             patch.object(MOD, "fetch_usage", return_value=(providers, {}, None)), \
+             patch.object(MOD, "start_on_pane", side_effect=fake_start), \
+             patch.object(MOD, "signal_pid", side_effect=fake_signal), \
+             patch.object(MOD, "ancestor_pids", return_value=[1, 2]), \
+             patch.object(MOD, "socket_call", side_effect=lambda m, p: moves.append((m, p)) or {}), \
+             patch.object(MOD.time, "sleep", return_value=None), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            out = MOD.cmd_spawn(argv)
+        return out, started, moves
+
+    def test_spawn_tier_creates_tab_with_no_auto_start_and_starts_only_picked_agent(self):
+        usage = usage_json(codex=95, grok=10, agy=(20, 20))
+        usage["claude"] = collector_claude(50)
+        out, started, _ = self.spawn(["lane", "--workspace", "tools", "--tier", "a", "--cwd", str(self.tools)], usage=usage)
+        self.assertEqual(started, [("lane", "rpi", ["--model", "cliproxy-codex/gpt-6.2-astra", "--thinking", "high"])])
+        self.assertEqual((out["tab_id"], out["name"], out["kind"], out["provider"], out["tier"]),
+                         ("wT:t99", "lane", "rpi", "codex", "a"))
+        self.assertIn("codex 95% left", out["why"])
+        self.assertTrue({"compared", "filters", "model", "effort"}.issubset(out))
+        self.assertEqual(len([c for c in self.calls if c[:2] == ["tab", "create"]]), 1)
+        self.assertEqual(self.events, [("start", "lane", "rpi")])
+
+    def test_spawn_tier_secrets_and_client_workspace_keep_only_rpi(self):
+        out, started, _ = self.spawn(["lane", "--workspace", "tools", "--tier", "mid", "--secrets"])
+        self.assertEqual((out["kind"], started[0][1]), ("rpi", "rpi"))
+        self.assertIn("--secrets", out["filters"][0])
+        # Without --cwd in a client workspace, spawn reads root_pane cwd and applies client filters
+        out, started, _ = self.spawn(["lane", "--workspace", "acme", "--tier", "dumb"], ws="wA", cwd=self.projects / "acme")
+        self.assertEqual((out["kind"], started[0][1]), ("rpi", "rpi"))
+        self.assertIn("client project", out["filters"][0])
+
+    def test_spawn_tier_with_deploy_file_and_hq_workspace_skips_agy_and_grok(self):
+        repo = self.projects / "places"
+        (repo / "config").mkdir(parents=True)
+        (repo / "config" / "deploy.yml").write_text("service: places\n")
+        out, _, _ = self.spawn(["geo", "--workspace", "tools", "--tier", "c", "--cwd", str(repo)])
+        self.assertEqual(out["kind"], "rpi")
+        self.assertIn("--tier skips agy, grok", self.stderr.getvalue())
+        out, _, _ = self.spawn(["role", "--workspace", "hq", "--tier", "c"], ws="wH")
+        self.assertEqual(out["kind"], "rpi")
+
+    def test_spawn_tier_stops_herdr_auto_started_pi_by_exact_pids_before_starting(self):
+        for kw in ({"auto_start": True}, {"delayed_auto_start": True, "row_lingers": True}):
+            with self.subTest(**kw):
+                out, started, _ = self.spawn(["lane", "--workspace", "tools", "--tier", "c"], **kw)
+                pid = 710 if kw.get("auto_start") else 711
+                self.assertEqual(self.events, [("signal", pid, MOD.signal.SIGTERM), ("start", "lane", "grok")])
+                self.assertNotIn(self.SHELL, [e[1] for e in self.events if e[0] == "signal"])
+                self.assertEqual(out["replaced"], {"agent": "pi", "name": None, "pids": [pid]})
+                self.assertEqual(started, [("lane", "grok", ["--model", "grok-4.7", "--reasoning-effort", "high"])])
+
+    def test_spawn_tier_refuses_when_auto_started_agent_does_not_exit(self):
+        with self.assertRaises(MOD.HerdrError) as caught:
+            self.spawn(["lane", "--workspace", "tools", "--tier", "c"], auto_start=True, ignores_term=True)
+        self.assertEqual(caught.exception.code, "REPLACE_NO_PROMPT")
+        self.assertFalse([e for e in self.events if e[0] == "start"])
+
+    def test_spawn_tier_with_kind_or_model_or_bad_flag_refused_before_tab_create(self):
+        for argv in (
+            ["lane", "--workspace", "tools", "--tier", "a", "--kind", "pi"],
+            ["lane", "--workspace", "tools", "--tier", "a", "--model", "x/y"],
+            ["lane", "--workspace", "tools", "--tier", "genius"],
+            ["lane", "--workspace", "tools", "--teir", "a"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(self.spawn, argv, code="USAGE")
+                self.assertFalse([c for c in self.calls if c[:2] == ["tab", "create"]])
+
+    def test_spawn_model_kind_and_index_keep_working(self):
+        out, started, moves = self.spawn(["lane", "--workspace", "tools", "--model", "fireworks/x", "--index", "2"])
+        self.assertEqual(started, [("lane", "pi", ["--model", "fireworks/x"])])
+        self.assertEqual(out["kind"], "pi")
+        self.assertNotIn("tier", out)
+        self.assertEqual(moves, [("tab.move", {"tab_id": "wT:t99", "insert_index": 2})])
 
 
 if __name__ == "__main__":

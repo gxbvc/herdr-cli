@@ -29,7 +29,8 @@ USAGE = """\
 Usage:
   herdr-cli workspaces
   herdr-cli tabs [--workspace ID|label]
-  herdr-cli spawn <name> --workspace ID|label [--kind KIND] [--model M] [--cwd PATH] [--label TEXT] [--index N]
+  herdr-cli spawn <name> --workspace ID|label [--kind KIND] [--model M] [--cwd PATH] [--label TEXT] [--index N] [-- AGENT_FLAGS...]
+  herdr-cli spawn <name> --workspace ID|label --tier s|a|b|c [--secrets] [--cwd PATH] [--label TEXT] [--index N] [-- AGENT_FLAGS...]
   herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [--replace] [--dry-run] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kinds agy and grok: see below)
   herdr-cli start <name> --tab TAB_ID --tier s|a|b|c [--secrets] [--replace] [--dry-run] [-- AGENT_FLAGS...]   (aliases: smart=a, mid=b, dumb=c; picks provider, kind, model and effort by tier)
   herdr-cli send <tab|name> [--no-prefix] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
@@ -216,6 +217,17 @@ def read_prompt(args):
     if path:
         with open(path, encoding="utf-8") as handle:
             return args, handle.read()
+    if len(args) == 1 and args[0].startswith("@"):
+        candidate = args[0][1:]
+        expanded = os.path.expanduser(candidate)
+        if candidate and os.path.isfile(expanded):
+            try:
+                with open(expanded, "rb"):
+                    pass
+            except OSError:
+                pass
+            else:
+                raise HerdrError(f"@file syntax is not supported; use --file {candidate}", "USAGE")
     if args:
         return [], " ".join(args)
     if sys.stdin.isatty():
@@ -1064,60 +1076,131 @@ def cmd_tabs(args):
     return emit_ok({"tabs": rows})
 
 
+def validate_tier_args(tier, kind, raw_args):
+    """Refuse --tier combined with --kind/--model, or an unknown tier name."""
+    if not tier:
+        return
+    if kind or any(a == "--model" or a.startswith("--model=") for a in raw_args):
+        raise HerdrError("--tier picks the kind and the model: do not pass --kind or --model with it (one way to choose)", "USAGE")
+    if not normalize_tier(tier):
+        aliases = ", ".join(f"{k}={v}" for k, v in TIER_ALIASES.items())
+        raise HerdrError(f"--tier must be one of {', '.join(TIERS)} (aliases: {aliases})", "USAGE")
+
+
+def parse_single_name(args, command):
+    """Extract the single positional agent name before --, refusing stray flags or extra args."""
+    if not args:
+        raise HerdrError(f"{command} needs a name", "USAGE")
+    if len(args) > 1 or args[0].startswith("-"):
+        bad = " ".join(args if args[0].startswith("-") else args[1:])
+        raise HerdrError(f"unexpected argument for {command}: {bad} (put agent flags after --)", "USAGE")
+    return args[0]
+
+
+def pick_fields(picked):
+    return {k: picked[k] for k in ("tier", "provider", "model", "effort", "why", "compared", "filters") if k in picked}
+
+
+def pick_and_guard(name, tab_id, cwd, kind, tier, secrets, extra):
+    """Resolve --tier pick (if any) and enforce agy/grok guards for the tab. Returns (kind, extra, picked)."""
+    picked = None
+    if tier:
+        picked = choose_tier(tier, name, tab_id, cwd, bool(secrets))
+        kind = picked["kind"]
+        extra = ["--model", picked["model"], *effort_flags(kind, picked.get("effort"), extra), *extra]
+    kind = kind or "pi"
+    if kind in AGY_KINDS:
+        check_agy_cwd(cwd, kind)
+        ws_why = client_workspace_reason(tab_id, kind)
+        if ws_why:
+            raise HerdrError(f"{kind} refused: {ws_why}. {KIND_REASON[kind]}", block_code(kind))
+        refuse_no_guard_kind(kind, name, tab_id, bool(secrets))
+    return kind, extra, picked
+
+
+def stop_auto_started(tab_id, pane_id):
+    """Ensure a new tab is at a shell prompt; if herdr auto-started an agent, stop it safely by exact PIDs."""
+    if agent_row(pane_id):
+        return stop_pane_agent(tab_id, pane_id)
+    try:
+        require_shell_prompt(tab_id, pane_id)
+        return None
+    except HerdrError as error:
+        if error.code == "PANE_NOT_AT_PROMPT" and agent_row(pane_id):
+            return stop_pane_agent(tab_id, pane_id)
+        raise
+
+
 def cmd_spawn(args):
     args, workspace = take_flag(args, "--workspace", True)
     args, kind = take_flag(args, "--kind", True)
+    args, tier = take_flag(args, "--tier", True)
+    args, secrets = take_flag(args, "--secrets")
     args, cwd = take_flag(args, "--cwd", True)
     args, label = take_flag(args, "--label", True)
     args, index = take_flag(args, "--index", True)
+    validate_tier_args(tier, kind, args)
     args, extra = split_extra(args)
-    if not args:
-        raise HerdrError("spawn needs a name", "USAGE")
+    name = parse_single_name(args, "spawn")
     if not workspace:
         raise HerdrError("spawn needs --workspace", "USAGE")
-    name = args[0]
-    kind = kind or "pi"
+    if index is not None:
+        try:
+            int(index)
+        except ValueError as error:
+            raise HerdrError(f"--index must be an integer: {index}", "USAGE") from error
     workspace_row = resolve_workspace(workspace)
     workspace_id = workspace_row["workspace_id"]
-    if kind in AGY_KINDS:
-        if cwd:
-            check_agy_cwd(cwd, kind)
-        else:
-            check_agy_workspace(workspace_row, kind)
-        if kind == "grok":
-            reason = secret_lane_reason(name, None, False, workspace_label=workspace_row.get("label"),
-                                        extra_names=load_tiers()["secret_names"])
-            if reason:
-                raise HerdrError(f"grok refused: this is a secret lane ({reason}), and the Grok CLI has no secret guard. "
-                                 "Use a pi or rpi kind", block_code(kind))
+    if not tier:
+        kind = kind or "pi"
+        if kind in AGY_KINDS:
+            if cwd:
+                check_agy_cwd(cwd, kind)
+            else:
+                check_agy_workspace(workspace_row, kind)
+            refuse_no_guard_kind(kind, name, None, bool(secrets), workspace_label=workspace_row.get("label"))
     created = herdr(tab_create_argv(workspace_id, cwd=cwd, label=label or name))
     tab = created.get("tab") or {}
     root = created.get("root_pane") or {}
     pane_id = root.get("pane_id")
     tab_id = tab.get("tab_id")
-    if not pane_id:
-        if not tab_id:
-            raise HerdrError("tab create did not return a tab", "HERDR")
-        pane_id = pane_for_tab(tab_id)["pane_id"]
+    if not tab_id:
+        raise HerdrError("tab create did not return a tab", "HERDR")
+    pane_cwd = cwd or root.get("cwd")
+    if not pane_id or (pane_cwd is None and (tier or kind in AGY_KINDS)):
+        pane = pane_for_tab(tab_id)
+        pane_id = pane_id or pane["pane_id"]
+        if pane_cwd is None:
+            pane_cwd = pane.get("cwd")
+    picked = None
+    if tier:
+        kind, extra, picked = pick_and_guard(name, tab_id, pane_cwd, None, tier, secrets, extra)
+    replaced = stop_auto_started(tab_id, pane_id)
     start_on_pane(name, kind, pane_id, extra=extra)
     if index is not None and tab_id:
         socket_call("tab.move", {"tab_id": tab_id, "insert_index": int(index)})
-    return emit_ok({
+    result = {
         "workspace_id": workspace_id,
         "tab_id": tab_id,
         "label": tab.get("label") or label or name,
         "name": name,
         "kind": kind,
-        "cwd": cwd,
-    })
+        "cwd": pane_cwd,
+    }
+    if picked:
+        result.update(pick_fields(picked))
+    if replaced:
+        result["replaced"] = replaced
+    return emit_ok(result)
 
 
-def refuse_no_guard_kind(kind, name, tab_id, secrets):
+def refuse_no_guard_kind(kind, name, tab_id, secrets, workspace_label=None):
     """grok never runs a secret lane (no secret guard, Security). agy refuses an explicit --secrets."""
     if kind == "agy" and secrets:
         raise HerdrError("agy refused: --secrets was passed, and agy has no secret guard", block_code(kind))
     if kind == "grok":
-        reason = secret_lane_reason(name, tab_id, secrets, extra_names=load_tiers()["secret_names"])
+        reason = secret_lane_reason(name, tab_id, secrets, workspace_label=workspace_label,
+                                    extra_names=load_tiers()["secret_names"])
         if reason:
             raise HerdrError(f"grok refused: this is a secret lane ({reason}), and the Grok CLI has no secret guard. "
                              "Use a pi or rpi kind", block_code(kind))
@@ -1268,7 +1351,7 @@ def refuse_busy_pane(name, tab_id, pane_id):
         return row
     raise HerdrError(f"start refused: tab {tab_id} already runs {row.get('agent')} agent "
                      f"{row.get('name') or '(no name)'} ({row.get('agent_status') or 'unknown status'}). "
-                     "Make a new tab (herdr-cli spawn), or pass --replace if you mean it", "PANE_BUSY")
+                     "Use --replace (see --dry-run first) to replace it, or make a new tab (herdr-cli spawn)", "PANE_BUSY")
 
 
 def cmd_start(args):
@@ -1278,30 +1361,17 @@ def cmd_start(args):
     args, secrets = take_flag(args, "--secrets")
     args, replace = take_flag(args, "--replace")
     args, dry_run = take_flag(args, "--dry-run")
-    if tier and (kind or "--model" in args):
-        raise HerdrError("--tier picks the kind and the model: do not pass --kind or --model with it (one way to choose)", "USAGE")
+    validate_tier_args(tier, kind, args)
     args, extra = split_extra(args)
-    if not args:
-        raise HerdrError("start needs a name", "USAGE")
+    name = parse_single_name(args, "start")
     if not tab_id:
         raise HerdrError("start needs --tab", "USAGE")
-    name = args[0]
     pane = pane_for_tab(tab_id)
-    picked = None
-    if tier:
-        picked = choose_tier(tier, name, tab_id, pane.get("cwd"), bool(secrets))
-        kind = picked["kind"]
-        extra = ["--model", picked["model"], *effort_flags(kind, picked.get("effort"), extra), *extra]
-    if kind in AGY_KINDS:
-        check_agy_cwd(pane.get("cwd"), kind)
-        ws_why = client_workspace_reason(tab_id, kind)
-        if ws_why:
-            raise HerdrError(f"{kind} refused: {ws_why}. {KIND_REASON[kind]}", block_code(kind))
-        refuse_no_guard_kind(kind, name, tab_id, bool(secrets))
+    kind, extra, picked = pick_and_guard(name, tab_id, pane.get("cwd"), kind, tier, secrets, extra)
     pane_id = pane["pane_id"]
-    result = {"tab_id": tab_id, "name": name, "kind": kind or "pi"}
+    result = {"tab_id": tab_id, "name": name, "kind": kind}
     if picked:
-        result.update({k: picked[k] for k in ("tier", "provider", "model", "effort", "why", "compared", "filters") if k in picked})
+        result.update(pick_fields(picked))
     if dry_run:
         # read only: report the pick and the pane; nothing is stopped, typed or started
         row = agent_row(pane_id)

@@ -676,5 +676,73 @@ class RpiSessionTest(unittest.TestCase):
         self.assertTrue(facts["last_assistant_at"].startswith("2026-11-09T03:27:51"))
 
 
+class AtFileTest(unittest.TestCase):
+    """pc_ed86bd5c: @FILE is not read; if the sole text arg names a readable file after @, refuse with 'use --file PATH'."""
+
+    def test_send_at_readable_file_refused_with_use_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "msg.md"
+            path.write_text("secret body\n")
+            with patch.object(MOD, "herdr") as herdr, \
+                 patch.object(MOD, "journal_send") as journal, \
+                 patch.object(MOD.sys, "stdout", new_callable=io.StringIO) as out:
+                code = MOD.main(["send", "w0:t1", "--no-prefix", f"@{path}"])
+            self.assertEqual(code, 1)
+            body = json.loads(out.getvalue())
+            self.assertFalse(body["ok"])
+            self.assertEqual(body["code"], "USAGE")
+            self.assertIn(f"use --file {path}", body["error"])
+            herdr.assert_not_called()
+            journal.assert_not_called()
+
+    def test_ask_at_readable_file_refused_too(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "q.md"
+            path.write_text("question\n")
+            with patch.object(MOD, "herdr") as herdr:
+                with self.assertRaises(MOD.HerdrError) as caught:
+                    MOD.cmd_ask(["w0:t1", "--no-prefix", f"@{path}"])
+            self.assertEqual(caught.exception.code, "USAGE")
+            self.assertIn(f"use --file {path}", str(caught.exception))
+            herdr.assert_not_called()
+
+    def test_send_at_tilde_file_refused_with_use_file(self):
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "note.md").write_text("hi\n")
+            with patch.dict(MOD.os.environ, {"HOME": home}), patch.object(MOD, "herdr") as herdr:
+                with self.assertRaises(MOD.HerdrError) as caught:
+                    MOD.cmd_send(["w0:t1", "--no-prefix", "@~/note.md"])
+            self.assertEqual(caught.exception.code, "USAGE")
+            self.assertIn("use --file ~/note.md", str(caught.exception))
+            herdr.assert_not_called()
+
+    def test_non_file_at_mentions_and_multi_word_messages_send_literally(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "msg.md"
+            path.write_text("body\n")
+            cases = [
+                ("@alice", "@alice"),
+                ("@", "@"),
+                (f"@{folder}", f"@{folder}"),  # directory, not a readable file
+                (f"@{path}.missing", f"@{path}.missing"),
+            ]
+            for arg, expected in cases:
+                with self.subTest(arg=arg), \
+                     patch.object(MOD, "target_agent", return_value={"name": "bot", "agent": "pi", "pane_id": "w0:p1"}), \
+                     patch.object(MOD, "resolve_target", return_value="bot"), \
+                     patch.object(MOD, "journal_send"), \
+                     patch.object(MOD, "emit_ok", side_effect=lambda d: d), \
+                     patch.object(MOD, "herdr", return_value={"sent": True}) as herdr:
+                    MOD.cmd_send(["bot", "--no-prefix", arg])
+                    self.assertEqual(herdr.call_args.args[0][3], expected)
+            with patch.object(MOD, "target_agent", return_value={"name": "bot", "agent": "pi", "pane_id": "w0:p1"}), \
+                 patch.object(MOD, "resolve_target", return_value="bot"), \
+                 patch.object(MOD, "journal_send"), \
+                 patch.object(MOD, "emit_ok", side_effect=lambda d: d), \
+                 patch.object(MOD, "herdr", return_value={"sent": True}) as herdr:
+                MOD.cmd_send(["bot", "--no-prefix", f"@{path}", "please", "read"])
+                self.assertEqual(herdr.call_args.args[0][3], f"@{path} please read")
+
+
 if __name__ == "__main__":
     unittest.main()
