@@ -734,8 +734,16 @@ class AtFileTest(unittest.TestCase):
                      patch.object(MOD, "journal_send"), \
                      patch.object(MOD, "emit_ok", side_effect=lambda d: d), \
                      patch.object(MOD, "herdr", return_value={"sent": True}) as herdr:
-                    MOD.cmd_send(["bot", "--no-prefix", arg])
+                    MOD.cmd_send(["bot", "--no-prefix"] + (["--allow-short"] if len(arg) < 2 else []) + [arg])
                     self.assertEqual(herdr.call_args.args[0][3], expected)
+            # A 1-character text is refused without --allow-short (stray 'x' sends, Nov 29).
+            for short in ("x", " y "):
+                with self.subTest(short=short), \
+                     patch.object(MOD, "target_agent", return_value={"name": "bot", "agent": "pi", "pane_id": "w0:p1"}), \
+                     patch.object(MOD, "herdr", return_value={"sent": True}) as herdr:
+                    with self.assertRaises(MOD.HerdrError):
+                        MOD.cmd_send(["bot", "--no-prefix", short])
+                    herdr.assert_not_called()
             with patch.object(MOD, "target_agent", return_value={"name": "bot", "agent": "pi", "pane_id": "w0:p1"}), \
                  patch.object(MOD, "resolve_target", return_value="bot"), \
                  patch.object(MOD, "journal_send"), \

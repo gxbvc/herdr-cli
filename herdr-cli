@@ -33,7 +33,7 @@ Usage:
   herdr-cli spawn <name> --workspace ID|label --tier s|a|b|c [--secrets] [--cwd PATH] [--label TEXT] [--index N] [-- AGENT_FLAGS...]
   herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [--replace] [--dry-run] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kinds agy and grok: see below)
   herdr-cli start <name> --tab TAB_ID --tier s|a|b|c [--secrets] [--replace] [--dry-run] [-- AGENT_FLAGS...]   (aliases: smart=a, mid=b, dumb=c; picks provider, kind, model and effort by tier)
-  herdr-cli send <tab|name> [--no-prefix] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
+  herdr-cli send <tab|name> [--no-prefix] [--allow-short] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
   herdr-cli read <tab|name> [--lines N] [--source SOURCE]
   herdr-cli wait <tab|name> [--until STATUS] [--timeout MS]
   herdr-cli ask <tab|name> [--no-prefix] [--file PATH] [--timeout MS] [--until STATUS] [text...]
@@ -1498,10 +1498,16 @@ def cmd_send(args):
         raise HerdrError("send needs a tab or name", "USAGE")
     target, args = args[0], args[1:]
     args, skip = take_flag(args, "--no-prefix")
+    args, allow_short = take_flag(args, "--allow-short")
     args, text = read_prompt(args)
     if not text:
         raise HerdrError("prompt text is empty. Usage: herdr-cli send <tab|name> \"TEXT\" (or --file PATH); "
                          "herdr-cli send --help shows every flag", "USAGE")
+    # Stray one-letter sends (an 'x' left over from a no-op test) reached manager tabs (papercuts pc_dc4f00f5,
+    # pc_95dcca02; Dreamer, Nov 29). A 1-character text is refused unless --allow-short says it is meant.
+    if len(text.strip()) < 2 and not allow_short:
+        raise HerdrError("prompt text is one character; refused to stop stray sends. Pass --allow-short if you "
+                         "mean it (for example a 'y' answer)", "USAGE")
     if not skip:
         text = sender_prefix(text) + text
     agent = target_agent(target)
