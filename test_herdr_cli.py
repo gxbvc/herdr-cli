@@ -143,20 +143,77 @@ class RpiSendTest(unittest.TestCase):
     RPI = {"name": "rpi-test", "tab_id": "w0:t2", "pane_id": "w0:p2", "agent": "rpi"}
     PI = {"name": "misc", "tab_id": "w0:tC1", "pane_id": "w0:pC1", "agent": "pi"}
 
-    def run_send(self, argv, rows):
+    @staticmethod
+    def screen(box=""):
+        """An rpi screen: output, the input box between two rules, the status line."""
+        return ("some output\n" + "\u2500" * 40 + "\n" + box + "\n" + "\u2500" * 40 + "\n~/proj (main)\n")
+
+    def run_send(self, argv, rows, screens=None):
+        """`screens`: the visible screen text each `agent read` returns, in order (the last one repeats). Default: an
+        empty input box. `agent read` and `agent list` calls are left out of the returned calls."""
         calls = []
+        screens = list(screens or [self.screen()])
 
         def fake(args, timeout=None):
             calls.append((list(args), timeout))
             if args[:2] == ["agent", "list"]:
                 return {"agents": rows}
+            if args[:2] == ["agent", "read"]:
+                return {"raw": screens.pop(0) if len(screens) > 1 else screens[0]}
             return {}
 
         with patch.object(MOD, "herdr", side_effect=fake), \
+             patch.object(MOD.time, "sleep", return_value=None), \
              patch.object(MOD, "journal_send", return_value=None), \
              patch.object(MOD, "emit_ok", side_effect=lambda data: data):
             out = MOD.cmd_send(argv)
-        return out, [c for c in calls if c[0][:2] != ["agent", "list"]]
+        return out, [c for c in calls if c[0][:2] not in (["agent", "list"], ["agent", "read"])]
+
+    def test_fresh_tab_text_left_in_the_box_gets_another_enter(self):
+        # pc_156cdc8c, pc_22409c8b: the first Enter was lost; the text sat in the input box
+        text = "Read BRIEF /tmp/brief.md now"
+        out, calls = self.run_send(["rpi-test", "--no-prefix", text], [self.RPI],
+                                   screens=[self.screen(), self.screen(text), self.screen(text), self.screen()])
+        enters = [c for c in calls if c[0] == ["pane", "send-keys", "w0:p2", "enter"]]
+        self.assertEqual(len(enters), 3)
+        self.assertEqual(len([c for c in calls if c[0][:2] == ["pane", "send-text"]]), 1, "never retype the text")
+        self.assertEqual((out["submitted"], out["enter_retries"]), (True, 2))
+
+    def test_wait_for_the_input_box_before_typing(self):
+        order = []
+
+        def fake(args, timeout=None):
+            order.append(args[:2])
+            if args[:2] == ["agent", "list"]:
+                return {"agents": [self.RPI]}
+            if args[:2] == ["agent", "read"]:
+                drawn = len([o for o in order if o == ["agent", "read"]]) > 3
+                return {"raw": self.screen() if drawn else "loading...\n"}
+            return {}
+
+        with patch.object(MOD, "herdr", side_effect=fake), patch.object(MOD.time, "sleep", return_value=None), \
+             patch.object(MOD, "journal_send", return_value=None), patch.object(MOD, "emit_ok", side_effect=lambda d: d):
+            MOD.cmd_send(["rpi-test", "--no-prefix", "hi there"])
+        typed = order.index(["pane", "send-text"])
+        self.assertEqual(len([o for o in order[:typed] if o == ["agent", "read"]]), 4)
+
+    def test_text_that_never_leaves_the_box_reports_submitted_false(self):
+        text = "stuck message here"
+        err = io.StringIO()
+        with patch.object(MOD.sys, "stderr", err):
+            out, calls = self.run_send(["rpi-test", "--no-prefix", text], [self.RPI], screens=[self.screen(text)])
+        self.assertFalse(out["submitted"])
+        self.assertEqual(out["enter_retries"], MOD.RPI_ENTER_TRIES)
+        self.assertIn("still in the input box", err.getvalue())
+
+    def test_long_text_shown_as_a_paste_marker_counts_as_unsent(self):
+        out, _ = self.run_send(["rpi-test", "--no-prefix", "x" * 500], [self.RPI],
+                               screens=[self.screen(), self.screen("[paste #1 +30 lines]"), self.screen()])
+        self.assertEqual((out["submitted"], out["enter_retries"]), (True, 1))
+
+    def test_unreadable_screen_does_not_claim_success(self):
+        out, _ = self.run_send(["rpi-test", "--no-prefix", "hello"], [self.RPI], screens=["no box here\n"])
+        self.assertIsNone(out["submitted"])
 
     def test_rpi_by_name_uses_send_text_then_enter_with_3s_timeouts(self):
         out, calls = self.run_send(["rpi-test", "--no-prefix", "line one\nline two"], [self.RPI])
@@ -187,7 +244,8 @@ class RpiSendTest(unittest.TestCase):
                 raise MOD.HerdrError("herdr timed out", "TIMEOUT")
             return {}
 
-        with patch.object(MOD, "herdr", side_effect=fake), patch.object(MOD, "journal_send", return_value=None):
+        with patch.object(MOD, "herdr", side_effect=fake), patch.object(MOD, "journal_send", return_value=None), \
+             patch.object(MOD.time, "sleep", return_value=None):
             with self.assertRaises(MOD.HerdrError):
                 MOD.cmd_send(["rpi-test", "--no-prefix", "hi"])
         self.assertNotIn(["pane", "send-keys", "w0:p2", "enter"], calls)

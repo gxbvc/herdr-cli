@@ -282,11 +282,62 @@ def target_agent(target):
     return None
 
 
-def pane_send(pane_id, text):
-    """Type text into a pane, then Enter. Each step has a hard 3 s timeout."""
+RPI_READY_TRIES = 20     # x 0.5 s: wait for a fresh rpi tab to draw its input box (pc_156cdc8c, pc_22409c8b)
+RPI_ENTER_TRIES = 4      # extra Enters, each after a 0.7 s look at the input box
+
+
+def rpi_input_box(screen):
+    """The text inside rpi's input box (between the last two rule lines of the screen), or None when the box is not drawn."""
+    lines = screen.splitlines()
+    rules = [i for i, line in enumerate(lines) if line.strip().startswith("\u2500") and line.count("\u2500") >= 20]
+    if len(rules) < 2:
+        return None
+    return "\n".join(lines[rules[-2] + 1:rules[-1]]).strip()
+
+
+def text_probe(text):
+    """The last 20 non-space characters of a text: what to look for in the input box (long text wraps there)."""
+    return re.sub(r"\s+", "", text)[-20:]
+
+
+def still_in_box(box, text):
+    """True when the input box still holds the text we typed (or rpi's paste marker for a long one)."""
+    if not box:
+        return False
+    return text_probe(text) in re.sub(r"\s+", "", box) or "[paste" in box.lower()
+
+
+def pane_send(pane_id, text, rpi=False):
+    """Type text into a pane, then Enter. Each step has a hard 3 s timeout.
+    rpi (pc_156cdc8c, pc_22409c8b: a fresh tab kept the text in its input box): first wait until the input box is drawn,
+    then after Enter look at the box and press Enter again (never retype the text) while our text is still in it."""
+    if rpi:
+        for _ in range(RPI_READY_TRIES):
+            if rpi_input_box(screen_text(pane_id, 14)) is not None:
+                break
+            time.sleep(0.5)
     herdr(["pane", "send-text", pane_id, text], timeout=PANE_SEND_TIMEOUT)
     herdr(["pane", "send-keys", pane_id, "enter"], timeout=PANE_SEND_TIMEOUT)
-    return {"pane_id": pane_id, "via": "pane-send-text"}
+    result = {"pane_id": pane_id, "via": "pane-send-text"}
+    if not rpi:
+        return result
+    retries = 0
+    for attempt in range(RPI_ENTER_TRIES + 1):
+        time.sleep(0.7)
+        box = rpi_input_box(screen_text(pane_id, 14))
+        if box is None:  # the screen cannot be read: say so, do not claim success
+            result.update(submitted=None, enter_retries=retries)
+            return result
+        if not still_in_box(box, text):
+            result.update(submitted=True, enter_retries=retries)
+            return result
+        if attempt == RPI_ENTER_TRIES:
+            break
+        herdr(["pane", "send-keys", pane_id, "enter"], timeout=PANE_SEND_TIMEOUT)
+        retries += 1
+    result.update(submitted=False, enter_retries=retries)
+    print(f"herdr-cli: the text is still in the input box of {pane_id} after {retries} extra Enters", file=sys.stderr)
+    return result
 
 
 def resolve_tab_id(target):
@@ -1574,7 +1625,7 @@ def cmd_send(args):
     if agent and agent.get("agent") in PANE_SEND_KINDS:
         if wait or until:
             raise HerdrError(f"--wait/--until are not supported for kind {agent.get('agent')}", "USAGE")
-        payload = pane_send(agent["pane_id"], text)
+        payload = pane_send(agent["pane_id"], text, rpi=agent.get("agent") == "rpi")
         payload["kind"] = agent.get("agent")
     else:
         payload = herdr(
