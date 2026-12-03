@@ -778,6 +778,48 @@ def fetch_usage():
         return {}, {}, f"agent-usage-cli gave no data ({type(error).__name__}: {error})"
 
 
+COOLDOWNS_ENV = "HERDR_CLI_COOLDOWNS"
+
+
+def fetch_cooldowns():
+    """(accounts, note) from agent-usage-cli's ruby/bin/cooldowns: one secret-free list of CLIProxy credentials with their
+    running cooldowns. Never raises. A failure gives no accounts (nothing is skipped) and a note."""
+    binary = os.environ.get(COOLDOWNS_ENV, "").strip()
+    argv = [binary] if binary else ["ruby", os.path.expanduser("~/tools/agent-usage-cli/ruby/bin/cooldowns")]
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False)
+        data = json.loads(done.stdout)
+        if not data.get("ok"):
+            raise ValueError((data.get("error") or {}).get("code") or "error")
+        return list(data["data"].get("accounts") or []), None
+    except Exception as error:
+        return [], f"cooldown list unavailable ({type(error).__name__}: {error})"
+
+
+def model_key(model):
+    """'cliproxy-codex/gpt-6.2-sol' -> 'gpt_6_2_sol' (how bin/cooldowns writes a model)."""
+    return re.sub(r"[^a-z0-9]+", "_", str(model).rsplit("/", 1)[-1].lower())
+
+
+def cooldown_until(cfg, model, accounts):
+    """The latest retry time (ISO text) when EVERY credential of the provider is disabled or in a running cooldown for
+    `model`, else None. A provider with no credentials in the list, or no `cooldown` key, is never skipped."""
+    word = cfg.get("cooldown")
+    mine = [a for a in accounts if a.get("provider") == word] if word else []
+    if not mine:
+        return None
+    key = model_key(model)
+    latest = ""
+    for account in mine:
+        if account.get("disabled"):
+            continue
+        hits = [c for c in account.get("cooldowns") or [] if c.get("model") in (key, "")]
+        if not hits:
+            return None
+        latest = max([latest, *[c.get("retryAt") or "unknown" for c in hits]], key=lambda t: (t != "unknown", t))
+    return latest or "further notice"
+
+
 def provider_windows(cfg, providers):
     """[(window, percent left)] for one provider from agent-usage-cli's JSON, or None when it has no number.
     claude: five_hour + seven_day. codex: primary + secondary, named by their length. grok: the weekly remainingPercent.
@@ -1038,11 +1080,28 @@ def choose_tier(tier, name, tab_id, cwd, secrets):
         print(f"herdr-cli: --tier skips {', '.join(kinds)}: {'; '.join(reasons)}", file=sys.stderr)
     if not rows:
         raise HerdrError(f"--tier {canon}: no provider is allowed here. " + "; ".join(filters), "TIER_NO_PROVIDER")
-    note = None
+    cool_accounts, cool_note = fetch_cooldowns()
+    cooled = {}
+    kept = []
+    for candidate in rows:
+        until = cooldown_until(table["providers"][candidate["provider"]], candidate["model"], cool_accounts)
+        if until:
+            cooled[candidate["provider"]] = f"{candidate['provider']} {candidate['model']} until {until}"
+        else:
+            kept.append(candidate)
+    if cooled:
+        filters.append("usage cooldown: " + "; ".join(cooled.values()))
+        print(f"herdr-cli: --tier skips {', '.join(sorted(cooled))}: usage cooldown on every credential", file=sys.stderr)
+    if not kept:
+        raise HerdrError(f"--tier {canon}: every allowed provider is in a usage cooldown (" + "; ".join(cooled.values())
+                         + "). Start the lane when one ends, or pass --kind and --model by hand.", "TIER_COOLDOWN")
+    rows = kept
+    note = cool_note
     errors = {}
     windows = {}
     if len(rows) > 1:
-        providers, errors, note = fetch_usage()
+        providers, errors, usage_note = fetch_usage()
+        note = "; ".join(n for n in (note, usage_note) if n) or None
         windows = {row["provider"]: provider_windows(table["providers"][row["provider"]], providers) for row in rows}
     entries = rank_providers(rows, windows, table["order"], table["floor"], table.get("prefer_first", {}).get(canon, ()))
     why = explain_pick(canon, entries, table["floor"], errors)
@@ -1637,10 +1696,15 @@ def cmd_move_workspace(args):
     return emit_ok({"workspace_id": workspace_id, "index": int(index)})
 
 
+LIMIT_ERROR = re.compile(r"\b429\b|usage[ _-]?limit|rate[ _-]?limit|quota|cooldown|too many requests", re.I)
+
+
 def session_facts(path):
-    """Deterministic facts from a pi session file. No LLM."""
+    """Deterministic facts from a pi session file. No LLM. `blocked` is true when the newest assistant message is a
+    usage-limit error (429, quota, cooldown): the lane is retrying, not working, whatever herdr shows for it."""
     facts = {"idle_hours": None, "ends_with_question": False, "last_user_at": None,
-             "last_assistant_at": None, "context_tokens": None, "last_assistant_tail": None}
+             "last_assistant_at": None, "context_tokens": None, "last_assistant_tail": None,
+             "blocked": False, "blocked_reason": None}
     if not path or not os.path.exists(path):
         return facts
     facts["idle_hours"] = round((time.time() - os.path.getmtime(path)) / 3600, 1)
@@ -1667,6 +1731,11 @@ def session_facts(path):
             if role == "user" and text.strip() and not text.startswith("Subagent progress"):
                 facts["last_user_at"] = record.get("timestamp")
             elif role == "assistant":
+                error = str(message.get("errorMessage") or "")
+                if message.get("stopReason") == "error" and LIMIT_ERROR.search(error):
+                    facts["blocked"], facts["blocked_reason"] = True, "usage limit error: " + error[:160]
+                elif text.strip() or message.get("stopReason") not in (None, "error"):
+                    facts["blocked"], facts["blocked_reason"] = False, None
                 usage = message.get("usage") or {}
                 if usage.get("totalTokens"):
                     facts["context_tokens"] = usage["totalTokens"]
@@ -1710,6 +1779,8 @@ def cmd_status(args):
             "session": session,
             **facts,
         }
+        if facts["blocked"]:
+            row["herdr_status"], row["status"] = row["status"], "blocked"
         if stale and (row["idle_hours"] is None or row["idle_hours"] < float(stale)):
             continue
         if questions and not row["ends_with_question"]:

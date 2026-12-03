@@ -34,10 +34,16 @@ c = ["grok"]
 # How to read each provider's usage from agent-usage-cli. `usage` is the provider key in its JSON ("" = no usage data).
 # Windows read: Claude five_hour + seven_day; Codex primary + secondary; Grok weekly remainingPercent;
 # agy `usage_group` five_hour + seven_day. The tightest window (least % left) is the provider's number.
+#
+# `cooldown` is the provider word in CLIProxy's credential list (agent-usage-cli ruby/bin/cooldowns). A row whose model has a
+# running usage cooldown on every credential of that provider is skipped by --tier. Providers that do not go through
+# CLIProxy's credential list (grok, agy, fireworks) have none.
 [providers.claude]
 usage = "claude"
+cooldown = "claude"
 [providers.codex]
 usage = "codex"
+cooldown = "codex"
 [providers.grok]
 usage = "grok"
 [providers.agy]

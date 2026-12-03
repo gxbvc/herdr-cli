@@ -20,6 +20,8 @@ MOD = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(MOD)
 REAL_DISABLED = dict(MOD.DISABLED_KINDS)
 MOD.DISABLED_KINDS = {}  # most tests cover agy itself; DisabledKinds below checks the real off switch
+REAL_FETCH_COOLDOWNS = MOD.fetch_cooldowns
+MOD.fetch_cooldowns = lambda: ([], None)  # never call the real CLIProxy list; the cooldown tests patch it
 
 ORDER = ["codex", "grok", "agy", "claude", "fireworks"]
 
@@ -569,6 +571,73 @@ class TierFilterTest(TierWorld):
         env = dict(self.env, HERDR_WORKSPACE_ID="wM", HERDR_TAB_ID="wM:t2")
         out = self.start(["lane", "--tier", "mid"], "wT:t1", env=env)
         self.assertEqual(out["filters"], [])
+
+    # ---- usage cooldowns (Tasks 88cb39cc): never start a lane on a model whose credentials are all cooling down ----
+    def with_cooldowns(self, accounts, argv, **kw):
+        env = dict(self.env, HERDR_WORKSPACE_ID="wM", HERDR_TAB_ID="wM:t2")
+        with patch.object(MOD, "fetch_cooldowns", return_value=(accounts, None)):
+            return self.start(argv, "wT:t1", env=env, **kw)
+
+    @staticmethod
+    def cool(provider, *models, until="2026-12-03T20:00:00Z"):
+        return {"provider": provider, "disabled": False,
+                "cooldowns": [{"model": m, "reason": "quota", "httpStatus": 429, "retryAt": until} for m in models]}
+
+    def test_cooled_down_codex_model_is_skipped(self):
+        out = self.with_cooldowns([self.cool("codex", "gpt_6_2_sol")], ["lane", "--tier", "b"])
+        self.assertNotEqual(out["provider"], "codex")
+        self.assertIn("usage cooldown: codex cliproxy-codex/gpt-6.2-sol until 2026-12-03T20:00:00Z", out["filters"])
+        self.assertIn("--tier skips codex", self.stderr.getvalue())
+
+    def test_cooldown_on_another_model_or_one_free_credential_keeps_the_provider(self):
+        base = self.with_cooldowns([], ["lane", "--tier", "b"])["provider"]
+        out = self.with_cooldowns([self.cool("codex", "gpt_6_2_astra")], ["lane", "--tier", "b"])
+        self.assertEqual((out["provider"], out["filters"]), (base, []))
+        free = {"provider": "codex", "disabled": False, "cooldowns": []}
+        out = self.with_cooldowns([self.cool("codex", "gpt_6_2_sol"), free], ["lane", "--tier", "b"])
+        self.assertEqual((out["provider"], out["filters"]), (base, []))
+
+    def test_every_credential_cooling_or_disabled_skips_and_names_the_latest_retry(self):
+        off = {"provider": "codex", "disabled": True, "cooldowns": []}
+        accounts = [self.cool("codex", "gpt_6_2_sol", until="2026-12-03T18:00:00Z"),
+                    self.cool("codex", "gpt_6_2_sol", until="2026-12-03T21:00:00Z"), off]
+        out = self.with_cooldowns(accounts, ["lane", "--tier", "b"])
+        self.assertIn("until 2026-12-03T21:00:00Z", " ".join(out["filters"]))
+
+    def test_every_allowed_provider_cooling_is_refused_with_tier_cooldown(self):
+        accounts = [self.cool("codex", "gpt_6_2_sol"), self.cool("claude", "claude_sonnet_5_5")]
+        # fireworks and agy have no credential list, so a secret lane (rpi only) keeps fireworks: not refused
+        out = self.with_cooldowns(accounts, ["lane", "--tier", "b", "--secrets"])
+        self.assertEqual(out["provider"], "fireworks")
+        # no provider left at all: the table with only the two cooled rows
+        table = MOD.load_tiers()
+        table["rows"] = [r for r in table["rows"] if r["provider"] in ("codex", "claude")]
+        with patch.object(MOD, "load_tiers", return_value=table):
+            self.refused(self.with_cooldowns, accounts, ["lane", "--tier", "b"], code="TIER_COOLDOWN")
+
+    def test_cooldown_list_failure_skips_nothing_and_adds_a_note(self):
+        env = dict(self.env, HERDR_WORKSPACE_ID="wM", HERDR_TAB_ID="wM:t2")
+        with patch.object(MOD, "fetch_cooldowns", return_value=([], "cooldown list unavailable (X)")):
+            out = self.start(["lane", "--tier", "b"], "wT:t1", env=env)
+        self.assertEqual(out["filters"], [])
+        self.assertIn("cooldown list unavailable", out["why"])
+
+    def test_fetch_cooldowns_reads_the_script_json(self):
+        script = self.tmp / "fake-cooldowns"
+        script.write_text("#!/bin/sh\necho '{\"ok\":true,\"data\":{\"accounts\":[{\"provider\":\"codex\",\"cooldowns\":[]}]}}'\n")
+        script.chmod(0o755)
+        with patch.dict(MOD.os.environ, {MOD.COOLDOWNS_ENV: str(script)}):
+            accounts, note = REAL_FETCH_COOLDOWNS()
+        self.assertEqual((accounts, note), ([{"provider": "codex", "cooldowns": []}], None))
+        script.write_text("#!/bin/sh\necho '{\"ok\":false,\"error\":{\"code\":\"CLIPROXY_KEY_MISSING\"}}'\nexit 1\n")
+        with patch.dict(MOD.os.environ, {MOD.COOLDOWNS_ENV: str(script)}):
+            accounts, note = REAL_FETCH_COOLDOWNS()
+        self.assertEqual(accounts, [])
+        self.assertIn("CLIPROXY_KEY_MISSING", note)
+
+    def test_model_key_matches_the_script_spelling(self):
+        self.assertEqual(MOD.model_key("cliproxy-codex/gpt-6.2-sol"), "gpt_6_2_sol")
+        self.assertEqual(MOD.model_key("cliproxy/claude-opus-5-5"), "claude_opus_5_5")
 
     def test_agy_start_in_a_client_workspace_refused_even_outside_a_client_folder(self):
         msg = self.refused(self.start, ["lane", "--kind", "agy"], "wA:t2", cwd=self.tools, code="AGY_BLOCK")

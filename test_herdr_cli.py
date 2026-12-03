@@ -677,6 +677,46 @@ class RpiSessionTest(unittest.TestCase):
         self.assertTrue(facts["last_assistant_at"].startswith("2026-11-09T03:27:51"))
 
 
+class BlockedStatusTest(unittest.TestCase):
+    """Tasks 88cb39cc: a lane whose newest assistant message is a usage-limit error is blocked, not idle."""
+
+    def facts(self, messages):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "s.jsonl")
+            with open(path, "w") as handle:
+                for index, (role, text, extra) in enumerate(messages):
+                    message = {"role": role, "content": [{"type": "text", "text": text}], **extra}
+                    handle.write(json.dumps({"type": "message", "timestamp": 1794194871548 + index, "message": message}, separators=(",", ":")) + "\n")
+            return MOD.session_facts(path)
+
+    def test_limit_error_on_the_first_turn_is_blocked(self):
+        facts = self.facts([("user", "Read BRIEF", {}),
+                            ("assistant", "", {"stopReason": "error", "errorMessage": "429 usage limit reached, retry in 7h"})])
+        self.assertTrue(facts["blocked"])
+        self.assertIn("usage limit", facts["blocked_reason"])
+
+    def test_later_good_answer_clears_it_and_other_errors_do_not_count(self):
+        error = ("assistant", "", {"stopReason": "error", "errorMessage": "rate limit"})
+        self.assertFalse(self.facts([error, ("assistant", "Done.", {"stopReason": "stop"})])["blocked"])
+        other = ("assistant", "", {"stopReason": "error", "errorMessage": "invalid request"})
+        self.assertFalse(self.facts([("user", "hi", {}), other])["blocked"])
+        self.assertFalse(self.facts([("user", "hi", {}), ("assistant", "ok", {})])["blocked"])
+
+    def test_status_shows_blocked_instead_of_the_herdr_state(self):
+        facts = {"idle_hours": 1.0, "ends_with_question": False, "last_user_at": None, "last_assistant_at": None,
+                 "context_tokens": None, "last_assistant_tail": None, "blocked": True, "blocked_reason": "usage limit error: 429"}
+        agent = {"tab_id": "w0:t1", "workspace_id": "w0", "name": "lane", "agent_status": "idle", "cwd": "/x", "agent": "rpi"}
+        with patch.object(MOD, "workspaces", return_value=[{"workspace_id": "w0", "label": "misc"}]), \
+             patch.object(MOD, "herdr", return_value={"tabs": [{"tab_id": "w0:t1", "label": "lane"}]}), \
+             patch.object(MOD, "agents", return_value=[agent]), \
+             patch.object(MOD, "agent_session_path", return_value="/s"), \
+             patch.object(MOD, "session_facts", return_value=facts), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            out = MOD.cmd_status([])
+        row = out["tabs"][0]
+        self.assertEqual((row["status"], row["herdr_status"], row["blocked"]), ("blocked", "idle", True))
+
+
 class AtFileTest(unittest.TestCase):
     """pc_ed86bd5c: @FILE is not read; if the sole text arg names a readable file after @, refuse with 'use --file PATH'."""
 
