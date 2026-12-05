@@ -43,8 +43,11 @@ Usage:
   herdr-cli move-workspace <ID|label> --index N
   herdr-cli status [--workspace ID|label] [--stale-hours N] [--questions] [--pretty]
 
-The unit is a tab in a workspace. Prompt text comes from --file, args, or stdin
-and is passed to herdr as one argv element, so leading # and -- are safe.
+The unit is a tab in a workspace. For send, an agent name matches in the caller's
+workspace first. If the name is still ambiguous, use one of the full tab IDs
+listed in the error. Shortened tab IDs are not accepted.
+Prompt text comes from --file, args, or stdin and is passed to herdr as one argv
+element, so leading # and -- are safe.
 Default --kind is pi. Other kinds: rpi (guarded launcher), agy and grok. Any other kind goes to herdr,
 which refuses the ones it does not know.
 agy = the way to use Google's top Gemini models, on Christian's Google AI Ultra subscription ($99 level,
@@ -273,13 +276,51 @@ def resolve_target(target):
     return target
 
 
-def target_agent(target):
-    """The agent row for a name or tab id, or None."""
-    for candidate in (target, ALIASES.get(target)):
-        for agent in agents():
-            if candidate and candidate in (agent.get("name"), agent.get("tab_id")):
+def resolve_send_target(target):
+    """Resolve once so the guard, delivery, and journal all use the same target."""
+    rows = agents()
+    if TAB_ID.fullmatch(target):
+        for agent in rows:
+            if agent.get("tab_id") == target:
                 return agent
-    return None
+        return {**pane_for_tab(target), "tab_id": target}
+
+    # Preserve existing exact pane targets, without advertising them as inputs.
+    for agent in rows:
+        if agent.get("pane_id") == target:
+            return agent
+
+    short_id = re.fullmatch(r":?(t[0-9A-Za-z]+)", target)
+    if short_id:
+        suffix = ":" + short_id[1]
+        tab_ids = sorted({agent["tab_id"] for agent in rows if agent.get("tab_id", "").endswith(suffix)})
+        if tab_ids:
+            # Do not send to a literal name when it could also mean a shortened ID.
+            raise HerdrError(f"shortened tab ID {target!r}; use a full tab ID: {', '.join(tab_ids)}", "SHORT_TAB_ID")
+
+    workspace_id = None
+    if not os.environ.get("TMUX"):  # tmux can inherit another tab's environment
+        caller_tab = os.environ.get("HERDR_TAB_ID", "")
+        workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or (
+            caller_tab.split(":", 1)[0] if TAB_ID.fullmatch(caller_tab) else None
+        )
+    for candidate in (target, ALIASES.get(target)):
+        if not candidate:
+            continue
+        matches = [agent for agent in rows if agent.get("name") == candidate]
+        if workspace_id:
+            local = [agent for agent in matches if agent["tab_id"].split(":", 1)[0] == workspace_id]
+            matches = local or matches
+        if len(matches) > 1:
+            tab_ids = ", ".join(sorted({agent["tab_id"] for agent in matches}))
+            raise HerdrError(f"ambiguous agent name {target!r}; use a full tab ID: {tab_ids}", "AMBIGUOUS_TARGET")
+        if matches:
+            return matches[0]
+
+    if short_id:
+        raise HerdrError(f"no agent named {target!r}; use a full tab ID (e.g. w0:t37), not a shortened ID",
+                         "SHORT_TAB_ID")
+    raise HerdrError(f"no tab or agent named {target!r}", "NOT_FOUND")
 
 
 RPI_READY_TRIES = 20     # x 0.5 s: wait for a fresh rpi tab to draw its input box (pc_156cdc8c, pc_22409c8b)
@@ -698,10 +739,9 @@ def find_agent(target):
     return None
 
 
-def guard_agy_send(target, agent=None):
+def guard_agy_send(agent):
     """Refuse a send or ask to an agy or grok tab from a tab that belongs to a client manager. Senders outside herdr
     (no HERDR_TAB_ID or HERDR_WORKSPACE_ID) and every other target are untouched."""
-    agent = agent or find_agent(target)
     if not agent or agent.get("agent") not in AGY_KINDS:
         return
     kind = agent["agent"]
@@ -1541,7 +1581,7 @@ def journal_module_path():
     return Path(os.path.expanduser(value)) if value else None
 
 
-def journal_send(target):
+def journal_send(tab_id):
     """Best effort; never read or pass prompt text into the journal."""
     try:
         import importlib.util
@@ -1551,7 +1591,7 @@ def journal_send(target):
         spec = importlib.util.spec_from_file_location("gxb_live_journal", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        module.try_append({"type": "message", "fromId": sender_id(), "toId": resolve_tab_id(target)})
+        module.try_append({"type": "message", "fromId": sender_id(), "toId": tab_id})
     except Exception:
         pass
 
@@ -1618,21 +1658,21 @@ def cmd_send(args):
     if len(text.strip()) < 2 and not allow_short:
         raise HerdrError("prompt text is one character; refused to stop stray sends. Pass --allow-short if you "
                          "mean it (for example a 'y' answer)", "USAGE")
+    agent = resolve_send_target(target)
+    guard_agy_send(agent)
     if not skip:
         text = sender_prefix(text) + text
-    agent = target_agent(target)
-    guard_agy_send(target, agent)
-    if agent and agent.get("agent") in PANE_SEND_KINDS:
+    kind = agent.get("agent")
+    pane_id = agent["pane_id"]
+    if kind in PANE_SEND_KINDS:
         if wait or until:
-            raise HerdrError(f"--wait/--until are not supported for kind {agent.get('agent')}", "USAGE")
-        payload = pane_send(agent["pane_id"], text, rpi=agent.get("agent") == "rpi")
-        payload["kind"] = agent.get("agent")
+            raise HerdrError(f"--wait/--until are not supported for kind {kind}", "USAGE")
+        payload = pane_send(pane_id, text, rpi=kind == "rpi")
+        payload["kind"] = kind
     else:
-        payload = herdr(
-            prompt_argv(resolve_target(target), text, wait=bool(wait), timeout=timeout, until=until or None)
-        )
+        payload = herdr(prompt_argv(pane_id, text, wait=bool(wait), timeout=timeout, until=until or None))
     try:
-        journal_send(target)
+        journal_send(agent["tab_id"])
     except Exception:
         pass
     return emit_ok(payload)
@@ -1683,7 +1723,7 @@ def cmd_ask(args):
                          "herdr-cli ask --help shows every flag", "USAGE")
     if not skip:
         text = sender_prefix(text) + text
-    guard_agy_send(target)
+    guard_agy_send(find_agent(target))
     resolved = resolve_target(target)
     statuses = until or ["idle", "done", "blocked"]
     send_payload = herdr(prompt_argv(resolved, text, wait=True, timeout=timeout, until=statuses))

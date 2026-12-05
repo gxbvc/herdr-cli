@@ -36,7 +36,7 @@ class JournalSendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "private-prompt.md"
             path.write_text("private prompt from a file")
-            with patch.object(MOD, "resolve_target", return_value="w0:pC1"), \
+            with patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p1"}), \
                  patch.object(MOD, "herdr", return_value={"sent": True}) as herdr, \
                  patch.object(MOD, "journal_send", side_effect=OSError(28, "disk full")), \
                  patch.object(MOD, "emit_ok", return_value=0):
@@ -137,6 +137,73 @@ class SenderPrefixTest(unittest.TestCase):
             self.assertEqual(MOD.sender_prefix("hi"), "[w0 w0:tC1] ")
 
 
+class SendTargetTest(unittest.TestCase):
+    # Synthetic IDs. Put the remote match first to exercise list ordering.
+    REMOTE = {"name": "worker", "tab_id": "wExample2:t2", "pane_id": "wExample2:p2", "agent": "pi"}
+    LOCAL = {"name": "worker", "tab_id": "wExample1:t1", "pane_id": "wExample1:p1", "agent": "pi"}
+    OTHER_LOCAL = {"name": "worker", "tab_id": "wExample1:t3", "pane_id": "wExample1:p3", "agent": "pi"}
+
+    def run_send(self, target, env, rows):
+        def fake(argv, timeout=None):
+            if argv == ["agent", "list"]:
+                return {"agents": rows}
+            return {"sent": True}
+
+        with patch.dict(MOD.os.environ, env, clear=True), \
+             patch.object(MOD, "herdr", side_effect=fake) as herdr, \
+             patch.object(MOD, "journal_send") as journal, \
+             patch.object(MOD.sys, "stdout", new_callable=io.StringIO) as out:
+            code = MOD.main(["send", target, "--no-prefix", "hello"])
+        delivery = [call.args[0] for call in herdr.call_args_list if call.args[0] != ["agent", "list"]]
+        return code, json.loads(out.getvalue()), delivery, journal
+
+    def test_duplicate_name_prefers_callers_workspace(self):
+        for env in ({"HERDR_WORKSPACE_ID": "wExample1"}, {"HERDR_TAB_ID": "wExample1:t9"}):
+            with self.subTest(env=env):
+                code, body, delivery, journal = self.run_send("worker", env, [self.REMOTE, self.LOCAL])
+                self.assertEqual((code, body["ok"]), (0, True))
+                self.assertEqual(delivery, [["agent", "prompt", self.LOCAL["pane_id"], "hello"]])
+                journal.assert_called_once_with(self.LOCAL["tab_id"])
+
+    def test_remaining_name_ambiguity_lists_full_tab_ids_and_sends_nothing(self):
+        cases = [
+            ({}, [self.REMOTE, self.LOCAL], [self.REMOTE, self.LOCAL]),
+            ({"HERDR_WORKSPACE_ID": "wExample3"}, [self.REMOTE, self.LOCAL], [self.REMOTE, self.LOCAL]),
+            ({"HERDR_WORKSPACE_ID": "wExample1"}, [self.REMOTE, self.LOCAL, self.OTHER_LOCAL],
+             [self.LOCAL, self.OTHER_LOCAL]),
+            ({"TMUX": "test", "HERDR_WORKSPACE_ID": "wExample1"}, [self.REMOTE, self.LOCAL],
+             [self.REMOTE, self.LOCAL]),
+        ]
+        for env, rows, remaining in cases:
+            with self.subTest(env=env):
+                code, body, delivery, journal = self.run_send("worker", env, rows)
+                self.assertEqual((code, body["code"]), (1, "AMBIGUOUS_TARGET"))
+                for row in rows:
+                    self.assertEqual(row["tab_id"] in body["error"], row in remaining)
+                self.assertEqual(delivery, [])
+                journal.assert_not_called()
+
+    def test_short_tab_id_requires_a_full_tab_id_and_sends_nothing(self):
+        for target, rows in (("t1", [self.LOCAL]), (":t1", [self.LOCAL]),
+                             ("t1", [self.LOCAL, dict(self.REMOTE, name="t1")])):
+            with self.subTest(target=target, rows=rows):
+                code, body, delivery, journal = self.run_send(target, {"HERDR_WORKSPACE_ID": "wExample1"}, rows)
+                self.assertEqual((code, body["code"]), (1, "SHORT_TAB_ID"))
+                self.assertIn("full tab ID", body["error"])
+                self.assertIn(self.LOCAL["tab_id"], body["error"])
+                self.assertEqual(delivery, [])
+                journal.assert_not_called()
+
+    def test_unique_remote_name_and_explicit_tab_id_still_work(self):
+        env = {"HERDR_WORKSPACE_ID": "wExample1"}
+        for target, rows in (("worker", [self.REMOTE]), (self.REMOTE["tab_id"], [self.REMOTE, self.LOCAL])):
+            with self.subTest(target=target):
+                code, body, delivery, journal = self.run_send(target, env, rows)
+                self.assertEqual((code, body["ok"]), (0, True))
+                self.assertEqual(delivery, [["agent", "prompt", self.REMOTE["pane_id"], "hello"]])
+                journal.assert_called_once_with(self.REMOTE["tab_id"])
+
+
 class RpiSendTest(unittest.TestCase):
     """herdr 0.9.1 cannot `agent prompt` an rpi tab; send types into the pane and presses Enter."""
 
@@ -227,7 +294,7 @@ class RpiSendTest(unittest.TestCase):
 
     def test_pi_still_uses_agent_prompt(self):
         _, calls = self.run_send(["misc", "--no-prefix", "hi"], [self.PI])
-        self.assertEqual(calls, [(["agent", "prompt", "misc", "hi"], None)])
+        self.assertEqual(calls, [(["agent", "prompt", self.PI["pane_id"], "hi"], None)])
 
     def test_rpi_wait_is_refused(self):
         with self.assertRaises(MOD.HerdrError):
@@ -399,7 +466,7 @@ class AgyKindTest(unittest.TestCase):
              patch.object(MOD, "emit_ok", side_effect=lambda data: data):
             MOD.cmd_send(["gem", "--no-prefix", "--wait", "hi"])
         prompt = [c for c in calls if c[:2] == ["agent", "prompt"]]
-        self.assertEqual(prompt, [["agent", "prompt", "gem", "hi", "--wait"]])
+        self.assertEqual(prompt, [["agent", "prompt", self.AGY["pane_id"], "hi", "--wait"]])
 
     def test_status_row_shows_agy_kind(self):
         row = MOD.public_tab(
@@ -442,8 +509,7 @@ class AgyKindTest(unittest.TestCase):
                 self.assertNotIn("prompt text is empty", text)
 
     def test_help_later_in_the_args_is_prompt_text(self):
-        with patch.object(MOD, "resolve_target", return_value="w0:t1"), \
-                patch.object(MOD, "target_agent", return_value=None), \
+        with patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p1"}), \
                 patch.object(MOD, "herdr", return_value={"sent": True}) as herdr, \
                 patch.dict(os.environ, {"HERDR_TAB_ID": "", "HERDR_WORKSPACE_ID": ""}), \
                 patch("sys.stdout", new_callable=io.StringIO):
@@ -646,12 +712,12 @@ class AgyBlockTest(unittest.TestCase):
         for workspace_id in ("wM", "wT"):
             calls = []
             self.send_as(workspace_id, calls=calls)
-            self.assertEqual(len([c for c in calls if c[:3] == ["agent", "prompt", "gem"]]), 1)
+            self.assertEqual(len([c for c in calls if c[:3] == ["agent", "prompt", self.AGY["pane_id"]]]), 1)
 
     def test_send_to_a_non_agy_tab_from_a_client_manager_unaffected(self):
         calls = []
         self.send_as("wA", target="lane", calls=calls)
-        self.assertEqual(len([c for c in calls if c[:3] == ["agent", "prompt", "lane"]]), 1)
+        self.assertEqual(len([c for c in calls if c[:3] == ["agent", "prompt", self.PI["pane_id"]]]), 1)
 
     def test_send_to_a_non_agy_tab_needs_no_managers_file(self):
         env = {"HOME": str(self.tmp), "HERDR_TAB_ID": "w0:tZ", "HERDR_WORKSPACE_ID": "wA"}
@@ -660,7 +726,7 @@ class AgyBlockTest(unittest.TestCase):
     def test_send_to_agy_from_outside_herdr_allowed(self):
         calls = []
         self.send_as("", env=dict(self.env), calls=calls)
-        self.assertEqual(len([c for c in calls if c[:3] == ["agent", "prompt", "gem"]]), 1)
+        self.assertEqual(len([c for c in calls if c[:3] == ["agent", "prompt", self.AGY["pane_id"]]]), 1)
 
     def test_send_to_agy_with_managers_file_missing_refused_from_a_herdr_tab(self):
         env = {"HOME": str(self.tmp), "HERDR_CLI_MANAGERS": str(self.tmp / "gone.yml"),
@@ -825,10 +891,10 @@ class AtFileTest(unittest.TestCase):
                 (f"@{folder}", f"@{folder}"),  # directory, not a readable file
                 (f"@{path}.missing", f"@{path}.missing"),
             ]
+            bot = {"name": "bot", "agent": "pi", "pane_id": "w0:p1", "tab_id": "w0:t1"}
             for arg, expected in cases:
                 with self.subTest(arg=arg), \
-                     patch.object(MOD, "target_agent", return_value={"name": "bot", "agent": "pi", "pane_id": "w0:p1"}), \
-                     patch.object(MOD, "resolve_target", return_value="bot"), \
+                     patch.object(MOD, "resolve_send_target", return_value=bot), \
                      patch.object(MOD, "journal_send"), \
                      patch.object(MOD, "emit_ok", side_effect=lambda d: d), \
                      patch.object(MOD, "herdr", return_value={"sent": True}) as herdr:
@@ -836,14 +902,11 @@ class AtFileTest(unittest.TestCase):
                     self.assertEqual(herdr.call_args.args[0][3], expected)
             # A 1-character text is refused without --allow-short (stray 'x' sends, Nov 29).
             for short in ("x", " y "):
-                with self.subTest(short=short), \
-                     patch.object(MOD, "target_agent", return_value={"name": "bot", "agent": "pi", "pane_id": "w0:p1"}), \
-                     patch.object(MOD, "herdr", return_value={"sent": True}) as herdr:
+                with self.subTest(short=short), patch.object(MOD, "herdr") as herdr:
                     with self.assertRaises(MOD.HerdrError):
                         MOD.cmd_send(["bot", "--no-prefix", short])
                     herdr.assert_not_called()
-            with patch.object(MOD, "target_agent", return_value={"name": "bot", "agent": "pi", "pane_id": "w0:p1"}), \
-                 patch.object(MOD, "resolve_target", return_value="bot"), \
+            with patch.object(MOD, "resolve_send_target", return_value=bot), \
                  patch.object(MOD, "journal_send"), \
                  patch.object(MOD, "emit_ok", side_effect=lambda d: d), \
                  patch.object(MOD, "herdr", return_value={"sent": True}) as herdr:

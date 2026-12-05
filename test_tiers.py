@@ -1055,7 +1055,9 @@ class GrokKindTest(TierWorld):
         self.assertEqual(caught.exception.code, "GROK_BLOCK")
 
     def test_send_to_grok_from_misc_reaches_herdr(self):
-        self.assertEqual(self.send(MOD.cmd_send, "wM:t1", "wM"), [["agent", "prompt", "gk", "hello"]])
+        workspace_id = self.SPACES[0]["workspace_id"]
+        prompts = self.send(MOD.cmd_send, f"{workspace_id}:t1", workspace_id)
+        self.assertEqual(prompts, [["agent", "prompt", self.GROK["pane_id"], "hello"]])
 
     def test_send_to_a_pi_tab_from_a_client_manager_is_unaffected(self):
         self.agents = [dict(self.GROK, agent="pi")]
