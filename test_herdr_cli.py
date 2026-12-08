@@ -18,6 +18,11 @@ LOADER.exec_module(MOD)
 MOD.DISABLED_KINDS = {}  # these tests cover agy itself; test_tiers.DisabledKinds checks the real off switch
 
 
+# herdr pane process-info for a pane whose foreground group is an agent, not the shell (send refuses a bare shell)
+AGENT_RUNNING = {"pane_id": "p", "shell_pid": 100, "foreground_process_group_id": 200,
+                 "foreground_processes": [{"pid": 200, "name": "agent"}, {"pid": 100, "name": "zsh"}]}
+
+
 class PromptArgvTest(unittest.TestCase):
     def test_heading_and_double_dash_stay_one_text_argv(self):
         argv = MOD.prompt_argv("w0:t1", "# Title\n--wait is content")
@@ -147,6 +152,8 @@ class SendTargetTest(unittest.TestCase):
         def fake(argv, timeout=None):
             if argv == ["agent", "list"]:
                 return {"agents": rows}
+            if argv[:2] == ["pane", "process-info"]:
+                return {"process_info": AGENT_RUNNING}
             return {"sent": True}
 
         with patch.dict(MOD.os.environ, env, clear=True), \
@@ -154,7 +161,8 @@ class SendTargetTest(unittest.TestCase):
              patch.object(MOD, "journal_send") as journal, \
              patch.object(MOD.sys, "stdout", new_callable=io.StringIO) as out:
             code = MOD.main(["send", target, "--no-prefix", "hello"])
-        delivery = [call.args[0] for call in herdr.call_args_list if call.args[0] != ["agent", "list"]]
+        delivery = [call.args[0] for call in herdr.call_args_list
+                    if call.args[0] != ["agent", "list"] and call.args[0][:2] != ["pane", "process-info"]]
         return code, json.loads(out.getvalue()), delivery, journal
 
     def test_duplicate_name_prefers_callers_workspace(self):
@@ -227,6 +235,8 @@ class RpiSendTest(unittest.TestCase):
                 return {"agents": rows}
             if args[:2] == ["agent", "read"]:
                 return {"raw": screens.pop(0) if len(screens) > 1 else screens[0]}
+            if args[:2] == ["pane", "process-info"]:
+                return {"process_info": AGENT_RUNNING}
             return {}
 
         with patch.object(MOD, "herdr", side_effect=fake), \
@@ -234,7 +244,7 @@ class RpiSendTest(unittest.TestCase):
              patch.object(MOD, "journal_send", return_value=None), \
              patch.object(MOD, "emit_ok", side_effect=lambda data: data):
             out = MOD.cmd_send(argv)
-        return out, [c for c in calls if c[0][:2] not in (["agent", "list"], ["agent", "read"])]
+        return out, [c for c in calls if c[0][:2] not in (["agent", "list"], ["agent", "read"], ["pane", "process-info"])]
 
     def test_fresh_tab_text_left_in_the_box_gets_another_enter(self):
         # pc_156cdc8c, pc_22409c8b: the first Enter was lost; the text sat in the input box
@@ -912,6 +922,209 @@ class AtFileTest(unittest.TestCase):
                  patch.object(MOD, "herdr", return_value={"sent": True}) as herdr:
                 MOD.cmd_send(["bot", "--no-prefix", f"@{path}", "please", "read"])
                 self.assertEqual(herdr.call_args.args[0][3], f"@{path} please read")
+
+
+class ReplaceNameTakenTest(unittest.TestCase):
+    """start --replace: the name is still held for the SAME pane after the agent exited (Dec 7). Release it, retry ONCE.
+    Fakes only: no real herdr."""
+
+    PANE = "w0:p5"
+    NAME = "lane"
+    SHELL_ONLY = {"pane_id": "w0:p5", "shell_pid": 100, "foreground_process_group_id": 100,
+                  "foreground_processes": [{"pid": 100, "name": "zsh"}]}
+
+    @staticmethod
+    def taken(name, *panes):
+        cands = "; ".join(f"terminal_id=term_{p} pane_id={p} workspace_id=w0 tab_id=w0:t5 cwd=/x status=Done" for p in panes)
+        failure = MOD.HerdrError(f"agent name {name} is already used; candidates: {cands}", "HERDR")
+        failure.herdr_code = "agent_name_taken"
+        return failure
+
+    def run_start(self, start_results, rows=None, replace=True, process_info=None, release_fails=False, kind="pi"):
+        """start_results: what each `agent start` does in turn: an exception to raise, or a dict to return."""
+        calls = []
+        results = list(start_results)
+
+        def fake(args, timeout=None):
+            calls.append(list(args))
+            if args[:2] == ["agent", "start"]:
+                result = results.pop(0) if results else {}
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            if args[:2] == ["agent", "list"]:
+                return {"agents": rows if rows is not None else []}
+            if args[:2] == ["pane", "list"]:  # every holder pane exists (a gone pane is freed by the older free_stale_name)
+                return {"panes": [{"pane_id": self.PANE}, {"pane_id": "w9:p4"}]}
+            if args[:2] == ["pane", "process-info"]:
+                return {"process_info": process_info or self.SHELL_ONLY}
+            if args[:2] == ["pane", "release-agent"] and release_fails:
+                raise MOD.HerdrError("release boom", "HERDR")
+            return {}
+
+        error = None
+        with patch.object(MOD, "herdr", side_effect=fake), patch.object(MOD.time, "sleep", return_value=None):
+            try:
+                MOD.start_on_pane(self.NAME, kind, self.PANE, replace=replace)
+            except MOD.HerdrError as caught:
+                error = caught
+        starts = [c for c in calls if c[:2] == ["agent", "start"]]
+        releases = [c for c in calls if c[:2] == ["pane", "release-agent"]]
+        return error, starts, releases
+
+    def test_same_pane_holder_releases_then_one_retry_works(self):
+        error, starts, releases = self.run_start([self.taken(self.NAME, self.PANE), {"ok": True}],
+                                                 rows=[{"name": self.NAME, "pane_id": self.PANE, "agent": "pi"}])
+        self.assertIsNone(error)
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(releases, [["pane", "release-agent", self.PANE, "--source", "herdr-cli", "--agent", "pi"]])
+
+    def test_same_pane_holder_and_the_retry_fails_stops_with_no_second_retry(self):
+        error, starts, releases = self.run_start([self.taken(self.NAME, self.PANE), self.taken(self.NAME, self.PANE)])
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(len(releases), 1)
+        self.assertEqual(error.code, "START_FAILED")
+        self.assertIn("No second retry", str(error))
+
+    def test_different_pane_holder_is_not_released(self):
+        error, starts, releases = self.run_start([self.taken(self.NAME, "w9:p4")])
+        self.assertEqual((len(starts), releases), (1, []))
+        self.assertIn("already used", str(error))
+
+    def test_own_pane_and_another_pane_both_holding_is_not_released(self):
+        error, starts, releases = self.run_start([self.taken(self.NAME, self.PANE, "w9:p4")])
+        self.assertEqual((len(starts), releases), (1, []))
+        self.assertIn("already used", str(error))
+
+    def test_agent_list_showing_the_name_on_another_pane_is_not_released(self):
+        error, starts, releases = self.run_start([self.taken(self.NAME, self.PANE)],
+                                                 rows=[{"name": self.NAME, "pane_id": "w9:p4", "agent": "pi"}])
+        self.assertEqual((len(starts), releases), (1, []))
+        self.assertIsNotNone(error)
+
+    def test_holder_not_named_in_the_error_is_not_released(self):
+        unknown = MOD.HerdrError("agent name lane is already used", "HERDR")
+        unknown.herdr_code = "agent_name_taken"
+        error, starts, releases = self.run_start([unknown])
+        self.assertEqual((len(starts), releases), (1, []))
+
+    def test_without_replace_nothing_is_released(self):
+        error, starts, releases = self.run_start([self.taken(self.NAME, self.PANE)], replace=False)
+        self.assertEqual((len(starts), releases), (1, []))
+        self.assertIn("already used", str(error))
+
+    def test_other_error_kind_is_not_released(self):
+        other = MOD.HerdrError("boom", "HERDR")
+        other.herdr_code = "something_else"
+        error, starts, releases = self.run_start([other])
+        self.assertEqual((len(starts), releases), (1, []))
+
+    def test_pane_no_longer_at_a_shell_is_not_released(self):
+        busy = dict(self.SHELL_ONLY, foreground_process_group_id=200,
+                    foreground_processes=[{"pid": 200, "name": "pi"}])
+        error, starts, releases = self.run_start([self.taken(self.NAME, self.PANE)], process_info=busy)
+        self.assertEqual((len(starts), releases), (1, []))
+
+    def test_release_that_fails_stops_with_a_clear_error_and_no_retry(self):
+        error, starts, releases = self.run_start([self.taken(self.NAME, self.PANE)], release_fails=True)
+        self.assertEqual((len(starts), len(releases)), (1, 1))
+        self.assertEqual(error.code, "NAME_RELEASE_FAILED")
+        self.assertIn("No retry", str(error))
+
+    def test_herdr_error_code_is_kept_from_the_json_error(self):
+        body = json.dumps({"error": {"code": "agent_name_taken", "message": "agent name x is already used; pane_id=w0:p5"}})
+        done = subprocess.CompletedProcess([], 1, stdout="", stderr=body)
+        with patch.object(MOD.subprocess, "run", return_value=done):
+            with self.assertRaises(MOD.HerdrError) as caught:
+                MOD.herdr(["agent", "start", "x"])
+        self.assertEqual(caught.exception.herdr_code, "agent_name_taken")
+        self.assertEqual(MOD.name_holders(caught.exception), ["w0:p5"])
+
+    def test_start_passes_replace_to_the_start_path(self):
+        seen = []
+        pane = {"pane_id": self.PANE, "cwd": "/tmp"}
+        for argv, expected in ((["x", "--tab", "w0:t5", "--replace"], True), (["x", "--tab", "w0:t5"], False)):
+            with patch.object(MOD, "pane_for_tab", return_value=pane), \
+                 patch.object(MOD, "pick_and_guard", return_value=("pi", [], None)), \
+                 patch.object(MOD, "stop_pane_agent", return_value=None), \
+                 patch.object(MOD, "refuse_busy_pane", return_value=None), \
+                 patch.object(MOD, "require_shell_prompt"), \
+                 patch.object(MOD, "start_on_pane", side_effect=lambda *a, **k: seen.append(k.get("replace"))), \
+                 patch.object(MOD, "emit_ok", return_value=0), \
+                 patch.dict(MOD.os.environ, {}, clear=True):
+                MOD.cmd_start(argv)
+        self.assertEqual(seen, [True, False])
+
+
+class SendToShellTest(unittest.TestCase):
+    """send refuses a pane that runs only a shell (Dec 7: a brief was typed into a bare zsh). Fakes only."""
+
+    ROW = {"name": "lane", "tab_id": "w0:t5", "pane_id": "w0:p5", "agent": "rpi"}  # the agent row stays after the process exits
+    SHELL_ONLY = {"pane_id": "w0:p5", "shell_pid": 100, "foreground_process_group_id": 100,
+                  "foreground_processes": [{"pid": 100, "name": "zsh"}]}
+
+    def send(self, args, info, row=None, info_error=False):
+        calls = []
+
+        def fake(argv, timeout=None):
+            calls.append(list(argv))
+            if argv[:2] == ["agent", "list"]:
+                return {"agents": [row or self.ROW]}
+            if argv[:2] == ["pane", "process-info"]:
+                if info_error:
+                    raise MOD.HerdrError("no process info", "HERDR")
+                return {"process_info": info}
+            if argv[:2] == ["agent", "read"]:
+                return {"raw": "x\n" + "\u2500" * 40 + "\n\n" + "\u2500" * 40 + "\n"}
+            return {}
+
+        error = None
+        with patch.object(MOD, "herdr", side_effect=fake), patch.object(MOD.time, "sleep", return_value=None), \
+             patch.object(MOD, "journal_send", return_value=None), patch.object(MOD, "emit_ok", side_effect=lambda d: d), \
+             patch.dict(MOD.os.environ, {}, clear=True):
+            try:
+                MOD.cmd_send(args)
+            except MOD.HerdrError as caught:
+                error = caught
+        typed = [c for c in calls if c[:2] in (["pane", "send-text"], ["pane", "send-keys"], ["agent", "prompt"])]
+        return error, typed
+
+    def test_shell_only_pane_is_refused_and_nothing_is_typed(self):
+        error, typed = self.send(["w0:t5", "--no-prefix", "the whole brief"], self.SHELL_ONLY)
+        self.assertEqual(error.code, "SEND_TO_SHELL")
+        self.assertEqual(typed, [])
+        self.assertNotIn("\n", str(error))
+        self.assertIn("--allow-shell", str(error))
+
+    def test_shell_only_pane_of_a_pi_row_is_refused_too(self):
+        error, typed = self.send(["w0:t5", "--no-prefix", "the whole brief"], self.SHELL_ONLY, row=dict(self.ROW, agent="pi"))
+        self.assertEqual((error.code, typed), ("SEND_TO_SHELL", []))
+
+    def test_allow_shell_types_into_the_shell(self):
+        error, typed = self.send(["w0:t5", "--no-prefix", "--allow-shell", "ls"], self.SHELL_ONLY)
+        self.assertIsNone(error)
+        self.assertEqual(typed[0], ["pane", "send-text", "w0:p5", "ls"])
+
+    def test_agent_pane_is_unchanged(self):
+        error, typed = self.send(["w0:t5", "--no-prefix", "hello"], AGENT_RUNNING, row=dict(self.ROW, agent="pi"))
+        self.assertIsNone(error)
+        self.assertEqual(typed, [["agent", "prompt", "w0:p5", "hello"]])
+
+    def test_agent_started_through_a_launcher_shell_is_not_a_bare_shell(self):
+        # the launcher is a bash process in its own foreground group, not the pane's shell
+        info = {"shell_pid": 100, "foreground_process_group_id": 300,
+                "foreground_processes": [{"pid": 301, "name": "rpi"}, {"pid": 300, "name": "bash"}]}
+        error, typed = self.send(["w0:t5", "--no-prefix", "hello"], info)
+        self.assertIsNone(error)
+        self.assertEqual(typed[0][:3], ["pane", "send-text", "w0:p5"])
+
+    def test_unreadable_process_info_does_not_block_the_send(self):
+        error, typed = self.send(["w0:t5", "--no-prefix", "hello"], None, info_error=True)
+        self.assertIsNone(error)
+        self.assertTrue(typed)
+
+    def test_help_names_allow_shell(self):
+        self.assertIn("--allow-shell", MOD.USAGE)
 
 
 if __name__ == "__main__":

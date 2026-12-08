@@ -33,7 +33,7 @@ Usage:
   herdr-cli spawn <name> --workspace ID|label --tier s|a|b|c [--secrets] [--cwd PATH] [--label TEXT] [--index N] [-- AGENT_FLAGS...]
   herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [--replace] [--dry-run] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kinds agy and grok: see below)
   herdr-cli start <name> --tab TAB_ID --tier s|a|b|c [--secrets] [--replace] [--dry-run] [-- AGENT_FLAGS...]   (aliases: smart=a, mid=b, dumb=c; picks provider, kind, model and effort by tier)
-  herdr-cli send <tab|name> [--no-prefix] [--allow-short] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
+  herdr-cli send <tab|name> [--no-prefix] [--allow-short] [--allow-shell] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
   herdr-cli read <tab|name> [--lines N] [--source SOURCE]
   herdr-cli wait <tab|name> [--until STATUS] [--timeout MS]
   herdr-cli ask <tab|name> [--no-prefix] [--file PATH] [--timeout MS] [--until STATUS] [text...]
@@ -79,6 +79,8 @@ emoji on the tab label (pios reads the same prefix). Index 0 is leftmost.
 
 
 class HerdrError(Exception):
+    herdr_code = None
+
     def __init__(self, message, code="HERDR"):
         super().__init__(message)
         self.code = code
@@ -123,6 +125,7 @@ def herdr(argv, timeout=None):
     if completed.returncode != 0:
         blob = err or out or f"herdr exited {completed.returncode}"
         code = "BUSY" if any(token in blob for token in BUSY) else "HERDR"
+        herdr_code = None
         for text in (err, out):
             if not text:
                 continue
@@ -133,8 +136,11 @@ def herdr(argv, timeout=None):
             error = parsed.get("error") or {}
             if error.get("code") in BUSY:
                 code = "BUSY"
+            herdr_code = herdr_code or error.get("code")
             blob = error.get("message") or blob
-        raise HerdrError(blob, code)
+        failure = HerdrError(blob, code)
+        failure.herdr_code = herdr_code  # herdr's own error code, for example agent_name_taken
+        raise failure
     if not out:
         return {}
     try:
@@ -556,7 +562,41 @@ def settle_first_run(name, kind, pane_id, wait_s=60):
     raise HerdrError(f"{kind} start timed out after {wait_s}s, not ready (name {'released' if released else 'STILL HELD: close the tab'})", "START_TIMEOUT")
 
 
-def start_on_pane(name, kind, pane_id, retries=10, delay_ms=500, timeout=None, extra=None):
+def name_holders(error):
+    """Pane ids that hold the name, read from a herdr agent_name_taken error. None for any other error. An empty
+    list means herdr named the error but gave no pane id (the holder is unknown)."""
+    if getattr(error, "herdr_code", None) != "agent_name_taken":
+        return None
+    return re.findall(r"pane_id=(\S+)", str(error))
+
+
+def release_own_stale_name(name, kind, pane_id, error):
+    """start --replace: herdr still holds the name for the pane we restart (the agent process exited, the entry stayed).
+    Release it with `herdr pane release-agent PANE --source herdr-cli --agent KIND`, only when the pane is the ONLY
+    holder: the error lists no other pane, the agent list shows the name on no other pane, and the pane is at a shell
+    prompt. Returns True when released, False when the holder is another pane or unknown (nothing released).
+    Raises HerdrError when the release itself fails."""
+    holders = name_holders(error)
+    if not holders or any(h != pane_id for h in holders):
+        return False
+    rows = [row for row in agents() if row.get("name") == name]
+    if any(row.get("pane_id") != pane_id for row in rows):
+        return False
+    try:
+        if not at_shell_prompt(pane_process_info(pane_id)):
+            return False
+    except HerdrError:
+        return False
+    agent_kind = next((row.get("agent") for row in rows if row.get("agent")), None) or kind
+    try:
+        herdr(["pane", "release-agent", pane_id, "--source", "herdr-cli", "--agent", agent_kind], timeout=10)
+    except HerdrError as release_error:
+        raise HerdrError(f"{error}. I could not release the name {name} from pane {pane_id}: {release_error}. No retry.",
+                         "NAME_RELEASE_FAILED") from release_error
+    return True
+
+
+def start_on_pane(name, kind, pane_id, retries=10, delay_ms=500, timeout=None, extra=None, replace=False):
     if kind in PANE_SEND_KINDS:
         return start_rpi_on_pane(name, pane_id, extra=extra)
     free_stale_name(name, pane_id)
@@ -579,6 +619,13 @@ def start_on_pane(name, kind, pane_id, retries=10, delay_ms=500, timeout=None, e
                     return {"agent": settle_first_run(name, kind, pane_id), "first_run_handled": True}
                 release_pane_agent(pane_id)
                 raise
+            if replace and release_own_stale_name(name, kind, pane_id, error):
+                # --replace and the name is held only by this pane: released above; ONE retry, no loop
+                try:
+                    return herdr(argv)
+                except HerdrError as retry_error:
+                    raise HerdrError(f"start failed again after releasing name {name} on pane {pane_id}: {retry_error}. No second retry.",
+                                     "START_FAILED") from retry_error
             if error.code != "BUSY" or attempt == retries - 1:
                 raise
             time.sleep(delay_ms / 1000)
@@ -1557,7 +1604,7 @@ def cmd_start(args):
         # a failed start of the same name (non-rpi) is freed by start_on_pane (free_stale_name); every other start must
         # find a shell prompt, so the launcher is never typed into a running program
         require_shell_prompt(tab_id, pane_id)
-    start_on_pane(name, kind or "pi", pane_id, extra=extra)
+    start_on_pane(name, kind or "pi", pane_id, extra=extra, replace=bool(replace))
     return emit_ok(result)
 
 
@@ -1637,6 +1684,19 @@ def sender_prefix(text):
     return "" if text.lstrip().startswith(prefix.strip()) else prefix
 
 
+def guard_shell_send(target, pane_id):
+    """Refuse a send to a pane that runs only a shell: the agent exited, the text would be typed into the bare shell
+    (Dec 7: a whole brief went into zsh). A shell prompt is the pane's foreground process group being the shell itself
+    (herdr pane process-info), the same test start uses. When herdr cannot say, the send goes on as before."""
+    try:
+        at_shell = at_shell_prompt(pane_process_info(pane_id))
+    except HerdrError:
+        return
+    if at_shell:
+        raise HerdrError(f"send refused: {target} runs only a shell (no agent process), so the text would be typed into the "
+                         "shell. Nothing was typed. Start the agent first, or pass --allow-shell if you mean it", "SEND_TO_SHELL")
+
+
 def cmd_send(args):
     args, wait = take_flag(args, "--wait")
     args, timeout = take_flag(args, "--timeout", True)
@@ -1649,6 +1709,7 @@ def cmd_send(args):
     target, args = args[0], args[1:]
     args, skip = take_flag(args, "--no-prefix")
     args, allow_short = take_flag(args, "--allow-short")
+    args, allow_shell = take_flag(args, "--allow-shell")
     args, text = read_prompt(args)
     if not text:
         raise HerdrError("prompt text is empty. Usage: herdr-cli send <tab|name> \"TEXT\" (or --file PATH); "
@@ -1660,10 +1721,12 @@ def cmd_send(args):
                          "mean it (for example a 'y' answer)", "USAGE")
     agent = resolve_send_target(target)
     guard_agy_send(agent)
+    pane_id = agent["pane_id"]
+    if not allow_shell:
+        guard_shell_send(target, pane_id)
     if not skip:
         text = sender_prefix(text) + text
     kind = agent.get("agent")
-    pane_id = agent["pane_id"]
     if kind in PANE_SEND_KINDS:
         if wait or until:
             raise HerdrError(f"--wait/--until are not supported for kind {kind}", "USAGE")

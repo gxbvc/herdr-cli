@@ -1025,6 +1025,7 @@ class GrokKindTest(TierWorld):
 
     def send(self, fn, sender_tab, sender_ws):
         self.agents = [self.GROK]
+        self.fg = [{"pid": 200, "name": "grok"}]  # the agent runs in the pane (send refuses a bare shell)
         env = dict(self.env, HERDR_TAB_ID=sender_tab, HERDR_WORKSPACE_ID=sender_ws)
         prompts = []
 
@@ -1061,6 +1062,7 @@ class GrokKindTest(TierWorld):
 
     def test_send_to_a_pi_tab_from_a_client_manager_is_unaffected(self):
         self.agents = [dict(self.GROK, agent="pi")]
+        self.fg = [{"pid": 200, "name": "pi"}]
         env = dict(self.env, HERDR_TAB_ID="wA:t1", HERDR_WORKSPACE_ID="wA")
         with patch.dict(MOD.os.environ, env, clear=True), \
              patch.object(MOD, "herdr", side_effect=self.fake_herdr), \
