@@ -42,6 +42,7 @@ Usage:
   herdr-cli move <tab|name> --index N
   herdr-cli move-workspace <ID|label> --index N
   herdr-cli status [--workspace ID|label] [--stale-hours N] [--questions] [--pretty]
+  herdr-cli commit-check-counts [--days N]
 
 The unit is a tab in a workspace. For send, an agent name matches in the caller's
 workspace first. If the name is still ambiguous, use one of the full tab IDs
@@ -73,6 +74,10 @@ herdr lists on the pane: SIGTERM to its exact PIDs from herdr process-info (neve
 prompt. It refuses and types nothing when it cannot read the processes or the prompt does not come back (REPLACE_NO_PROMPT),
 when the program is not a listed agent (REPLACE_NOT_AGENT), or when the agent runs this command (REPLACE_OWN_AGENT).
 --dry-run prints the pick (and the pane's agent, prompt state and the PIDs --replace would stop); nothing is stopped or started.
+send also looks up hex strings that follow a commit word (commit, main, live, merged, deployed, head, sha) in the sender's repo and
+logs ONE line per hit (time, sender, repo folder, found / not_found / not_checked, length; never text) to
+~/.local/state/herdr-cli/commit-check.log (HERDR_CLI_COMMIT_LOG overrides). Log only: it never changes or delays delivery.
+commit-check-counts prints the totals per result and per day.
 spawn always uses --no-focus. A star is a leading star
 emoji on the tab label (pios reads the same prefix). Index 0 is leftmost.
 """
@@ -1684,6 +1689,132 @@ def sender_prefix(text):
     return "" if text.lstrip().startswith(prefix.strip()) else prefix
 
 
+# Commit-id check (Tasks 15412): log only. A message can name a commit that does not exist (a lane sent a made-up id twice).
+# After a send, hex strings of 7 to 40 characters that stand right after a commit word are looked up in the sender's repo
+# and ONE line per hit goes to a log outside the repo. The message is never changed and the send never waits for, or
+# fails because of, this check. Our messages hold many hex ids that are not commits (key hashes, wake ids, run ids), so
+# only a hex string after a commit word counts: commit, main, live, merged, deployed, head, sha (any case), with at
+# most two plain words between ("merged at abc1234", "commit sha abc1234"). A filler word is letters only and not itself
+# hex. A string of digits only is a number, not a commit.
+COMMIT_WORDS = ("commit", "main", "live", "merged", "deployed", "head", "sha")
+COMMIT_SEP = r"[\s:=`'\"(\[#@-]+"
+COMMIT_HIT = re.compile(
+    r"\b(?:" + "|".join(COMMIT_WORDS) + r")\b(?:" + COMMIT_SEP + r"(?![0-9a-f]+\b)[a-z]{1,10}\b){0,2}" + COMMIT_SEP
+    + r"(?<![0-9a-z])([0-9a-f]{7,40})(?![0-9a-z])", re.IGNORECASE)
+COMMIT_CHECK_BUDGET_S = 0.5   # all git calls of one send together
+COMMIT_CHECK_MAX_HITS = 20
+COMMIT_LOG_ENV = "HERDR_CLI_COMMIT_LOG"
+
+
+def commit_hits(text):
+    """The distinct hex strings that stand right after a commit word, in order."""
+    seen, hits = set(), []
+    for match in COMMIT_HIT.finditer(text):
+        value = match.group(1)
+        if value.isdigit() or value.lower() in seen:
+            continue
+        seen.add(value.lower())
+        hits.append(value)
+    return hits[:COMMIT_CHECK_MAX_HITS]
+
+
+def commit_log_path():
+    from pathlib import Path
+    value = os.environ.get(COMMIT_LOG_ENV, "").strip()
+    return Path(os.path.expanduser(value)) if value else Path.home() / ".local/state/herdr-cli/commit-check.log"
+
+
+def run_git(args, timeout):
+    """(returncode, stderr) of a git command in the sender's cwd; never prompts, never fetches."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    done = subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout, env=env)
+    return done.returncode, (done.stderr or "") + (done.stdout or "")
+
+
+def check_commits(hits):
+    """[(result, repo folder name)] for each hit: found, not_found or not_checked. `git cat-file -e ID^{commit}` in the
+    sender's repo. That object store already holds every fetched branch (forgejo/main, origin/main), and nothing is
+    fetched. The whole check stops after COMMIT_CHECK_BUDGET_S; hits left over are not_checked."""
+    deadline = time.monotonic() + COMMIT_CHECK_BUDGET_S
+    unchecked = [("not_checked", "none")] * len(hits)
+    try:
+        code, out = run_git(["rev-parse", "--show-toplevel"], max(0.01, deadline - time.monotonic()))
+    except Exception:
+        return unchecked
+    if code != 0 or not out.strip():
+        return unchecked
+    repo = os.path.basename(out.strip().splitlines()[0]) or "none"
+    results = []
+    for value in hits:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            results.append(("not_checked", repo))
+            continue
+        try:
+            code, out = run_git(["cat-file", "-e", value + "^{commit}"], left)
+        except Exception:  # timeout, git missing
+            results.append(("not_checked", repo))
+            continue
+        if code == 0:
+            results.append(("found", repo))
+        elif "Not a valid object name" in out:
+            results.append(("not_found", repo))
+        else:  # not a repo, ambiguous short id, any other git error
+            results.append(("not_checked", repo))
+    return results
+
+
+def commit_check(text):
+    """Look up the commit-like ids in the text of a send and log one line per hit. Never raises, never changes the text."""
+    try:
+        hits = commit_hits(text)
+        if not hits:
+            return
+        results = check_commits(hits)
+        sender = sender_id()
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        lines = [json.dumps({"time": stamp, "sender": sender, "repo": repo, "result": result, "length": len(value)},
+                            separators=(",", ":")) for value, (result, repo) in zip(hits, results)]
+        path = commit_log_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, ("\n".join(lines) + "\n").encode())
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def cmd_commit_check_counts(args):
+    """Totals per result and per day from the commit-check log."""
+    args, days = take_flag(args, "--days", True)
+    if args:
+        raise HerdrError("usage: herdr-cli commit-check-counts [--days N]", "USAGE")
+    try:
+        limit = int(days) if days is not None else None
+    except ValueError:
+        raise HerdrError("--days needs a whole number", "USAGE")
+    first_day = time.strftime("%Y-%m-%d", time.localtime(time.time() - (limit - 1) * 86400)) if limit else None
+    total, per_day = {}, {}
+    try:
+        lines = commit_log_path().read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+            day, result = row["time"][:10], row["result"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if first_day and day < first_day:
+            continue
+        total[result] = total.get(result, 0) + 1
+        per_day.setdefault(day, {})
+        per_day[day][result] = per_day[day].get(result, 0) + 1
+    return emit_ok({"days": limit, "hits": sum(total.values()), "total": total, "per_day": dict(sorted(per_day.items()))})
+
+
 def guard_shell_send(target, pane_id):
     """Refuse a send to a pane that runs only a shell: the agent exited, the text would be typed into the bare shell
     (Dec 7: a whole brief went into zsh). A shell prompt is the pane's foreground process group being the shell itself
@@ -1711,6 +1842,7 @@ def cmd_send(args):
     args, allow_short = take_flag(args, "--allow-short")
     args, allow_shell = take_flag(args, "--allow-shell")
     args, text = read_prompt(args)
+    checked_text = text  # the commit check reads the text as given, before the sender prefix
     if not text:
         raise HerdrError("prompt text is empty. Usage: herdr-cli send <tab|name> \"TEXT\" (or --file PATH); "
                          "herdr-cli send --help shows every flag", "USAGE")
@@ -1734,6 +1866,7 @@ def cmd_send(args):
         payload["kind"] = kind
     else:
         payload = herdr(prompt_argv(pane_id, text, wait=bool(wait), timeout=timeout, until=until or None))
+    commit_check(checked_text)  # after delivery; log only; never raises
     try:
         journal_send(agent["tab_id"])
     except Exception:
@@ -1967,6 +2100,7 @@ COMMANDS = {
     "move": cmd_move,
     "move-workspace": cmd_move_workspace,
     "status": cmd_status,
+    "commit-check-counts": cmd_commit_check_counts,
 }
 
 

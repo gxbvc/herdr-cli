@@ -1127,5 +1127,200 @@ class SendToShellTest(unittest.TestCase):
         self.assertIn("--allow-shell", MOD.USAGE)
 
 
+class CommitCheckTest(unittest.TestCase):
+    """send looks up commit-like ids after a commit word and logs one line per hit. Log only. Fakes only: git is a fake."""
+
+    ROW = {"name": "lane", "tab_id": "w0:t5", "pane_id": "w0:p5", "agent": "pi"}
+    SHA = "abc1234d"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name) / "state" / "commit-check.log"
+        self.env = {"HERDR_CLI_COMMIT_LOG": str(self.log), "HERDR_TAB_ID": "w0:t9"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, repo="/work/myrepo", known=(), toplevel_code=0, raises=None):
+        """A fake run_git: rev-parse answers the repo path, cat-file -e finds the ids in `known`."""
+        self.git_calls = []
+
+        def fake(args, timeout):
+            self.git_calls.append(list(args))
+            if raises:
+                raise raises
+            if args[0] == "rev-parse":
+                return (toplevel_code, repo + "\n" if toplevel_code == 0 else "fatal: not a git repository\n")
+            value = args[2].split("^")[0]
+            if value in known:
+                return 0, ""
+            return 128, f"fatal: Not a valid object name {args[2]}\n"
+
+        return fake
+
+    def send(self, text, run_git=None, extra=(), patches=()):
+        sent = []
+
+        def fake(argv, timeout=None):
+            if argv[:2] == ["agent", "list"]:
+                return {"agents": [self.ROW]}
+            if argv[:2] == ["pane", "process-info"]:
+                return {"process_info": AGENT_RUNNING}
+            if argv[:2] == ["agent", "prompt"]:
+                sent.append(argv[3])
+            return {}
+
+        with patch.dict(MOD.os.environ, self.env, clear=True), patch.object(MOD, "herdr", side_effect=fake), \
+             patch.object(MOD, "journal_send", return_value=None), patch.object(MOD, "emit_ok", side_effect=lambda d: 0), \
+             patch.object(MOD, "run_git", side_effect=run_git or self.git()):
+            for extra_patch in patches:
+                extra_patch.start()
+            try:
+                code = MOD.cmd_send(["w0:t5", "--no-prefix", *extra, text])
+            finally:
+                patch.stopall()
+        return code, sent
+
+    def lines(self):
+        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    # what counts as a hit
+
+    def test_hits_only_after_a_commit_word(self):
+        for text, expected in (
+            ("commit abc1234d is live", ["abc1234d"]),
+            ("Merged: ABC1234D", ["ABC1234D"]),
+            ("PR 12 merged abc1234d", ["abc1234d"]),
+            ("LIVE abc1234d", ["abc1234d"]),
+            ("deployed `abc1234d`", ["abc1234d"]),
+            ("main (abc1234d)", ["abc1234d"]),
+            ("head abc1234d and sha 1a2b3c4d5e", ["abc1234d", "1a2b3c4d5e"]),
+            ("sha=abc1234d", ["abc1234d"]),
+            ("merged at abc1234d", ["abc1234d"]),
+            ("commit sha abc1234d", ["abc1234d"]),
+            ("key abc1234d wake abc1234d run 0a1b2c3d", []),            # no commit word
+            ("the commit message I said abc1234d", []),                   # more than two words between
+            ("commit abc123", []),                                        # 6 characters
+            ("commit " + "a1" * 21, []),                                  # 42 characters
+            ("commit 1234567", []),                                       # digits only: a number
+            ("ahead abc1234d domain abc1234d", []),                       # the word must stand alone
+            ("sha256 " + "ab12" * 16, []),
+            ("commit abc1234d, merged abc1234d", ["abc1234d"]),           # the same id once
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(MOD.commit_hits(text), expected)
+
+    # send
+
+    def test_hit_after_commit_is_found_and_logged(self):
+        code, sent = self.send(f"commit {self.SHA} is on main", self.git(known=(self.SHA,)))
+        self.assertEqual(code, 0)
+        row = self.lines()
+        self.assertEqual(len(row), 1)
+        self.assertEqual((row[0]["result"], row[0]["length"], row[0]["repo"], row[0]["sender"]),
+                         ("found", 8, "myrepo", "w0:t9"))
+        self.assertIn("rev-parse", self.git_calls[0])
+        self.assertEqual(self.git_calls[1], ["cat-file", "-e", self.SHA + "^{commit}"])
+
+    def test_hit_after_merged_not_found_is_logged_and_the_message_is_unchanged(self):
+        text = f"PR 41 merged {self.SHA}"
+        code, sent = self.send(text, self.git(known=()))
+        self.assertEqual((code, sent), (0, [text]))
+        self.assertEqual([r["result"] for r in self.lines()], ["not_found"])
+
+    def test_hex_without_a_commit_word_is_ignored(self):
+        code, sent = self.send(f"key {self.SHA} wake {self.SHA}")
+        self.assertEqual(code, 0)
+        self.assertEqual((self.lines(), self.git_calls), ([], []))
+
+    def test_no_repo_is_not_checked(self):
+        code, sent = self.send(f"commit {self.SHA}", self.git(toplevel_code=128))
+        self.assertEqual(code, 0)
+        row = self.lines()
+        self.assertEqual((row[0]["result"], row[0]["repo"]), ("not_checked", "none"))
+
+    def test_timeout_is_not_checked_and_the_send_still_goes(self):
+        text = f"commit {self.SHA}"
+        code, sent = self.send(text, self.git(raises=subprocess.TimeoutExpired("git", 0.5)))
+        self.assertEqual((code, sent), (0, [text]))
+        self.assertEqual([r["result"] for r in self.lines()], ["not_checked"])
+
+    def test_the_budget_is_for_all_hits_together(self):
+        with patch.object(MOD, "run_git", side_effect=self.git(known=("abc1234d",))), \
+             patch.object(MOD, "COMMIT_CHECK_BUDGET_S", 0):
+            self.assertEqual(MOD.check_commits(["abc1234d", "bcd2345e"]), [("not_checked", "myrepo")] * 2)
+        ticks = iter([0.0, 0.1, 0.2, 0.7, 0.8])  # deadline 0.5: the second lookup starts too late
+        with patch.object(MOD, "run_git", side_effect=self.git(known=("abc1234d", "bcd2345e"))), \
+             patch.object(MOD.time, "monotonic", side_effect=lambda: next(ticks)):
+            self.assertEqual(MOD.check_commits(["abc1234d", "bcd2345e"]),
+                             [("found", "myrepo"), ("not_checked", "myrepo")])
+
+    def test_an_exception_in_the_check_does_not_stop_the_send(self):
+        text = f"commit {self.SHA}"
+        for broken in (patch.object(MOD, "check_commits", side_effect=RuntimeError("boom")),
+                       patch.object(MOD, "commit_hits", side_effect=RuntimeError("boom")),
+                       patch.object(MOD, "commit_log_path", side_effect=RuntimeError("boom")),
+                       patch.object(MOD, "sender_id", side_effect=RuntimeError("boom"))):
+            with self.subTest(broken=broken.attribute):
+                code, sent = self.send(text, self.git(known=(self.SHA,)), patches=(broken,))
+                self.assertEqual((code, sent), (0, [text]))
+
+    def test_unwritable_log_does_not_stop_the_send(self):
+        blocker = Path(self.tmp.name) / "file"
+        blocker.write_text("x")
+        self.env["HERDR_CLI_COMMIT_LOG"] = str(blocker / "sub" / "log")
+        text = f"commit {self.SHA}"
+        code, sent = self.send(text, self.git(known=(self.SHA,)))
+        self.assertEqual((code, sent), (0, [text]))
+
+    def test_message_sent_to_herdr_is_byte_for_byte_the_same_as_without_the_check(self):
+        text = f"Line one\nmerged {self.SHA} and commit deadbeef12\n\u00e9 tail  "
+        _, with_check = self.send(text, self.git(known=(self.SHA,)))
+        with patch.object(MOD, "commit_check"):
+            _, without = self.send(text)
+        self.assertEqual(with_check, without)
+        self.assertEqual(with_check, [text])
+        self.assertEqual(len(self.lines()), 2)
+
+    def test_the_log_holds_no_message_text_and_no_hex_string(self):
+        text = f"PRIVATE-WORDS for the client: commit {self.SHA} / merged 0123456789abcdef"
+        self.send(text, self.git(known=()))
+        raw = self.log.read_text()
+        for secret in ("PRIVATE-WORDS", "client", self.SHA, "0123456789abcdef", "w0:t5"):
+            self.assertNotIn(secret, raw)
+        for row in self.lines():
+            self.assertEqual(sorted(row), ["length", "repo", "result", "sender", "time"])
+        self.assertEqual(sorted(r["length"] for r in self.lines()), [8, 16])
+        self.assertEqual(oct(self.log.stat().st_mode & 0o777), "0o600")
+
+    # counts
+
+    def test_counts_per_result_and_per_day(self):
+        self.log.parent.mkdir(parents=True)
+        today = MOD.time.strftime("%Y-%m-%d")
+        rows = [("2020-01-01T10:00:00", "found"), (today + "T10:00:00", "found"), (today + "T11:00:00", "not_found"),
+                (today + "T12:00:00", "not_checked"), (today + "T13:00:00", "not_found")]
+        self.log.write_text("\n".join(json.dumps({"time": t, "sender": "x", "repo": "r", "result": r, "length": 8})
+                                      for t, r in rows) + "\nnot json\n")
+        out = []
+        with patch.dict(MOD.os.environ, self.env, clear=True), patch.object(MOD, "emit_ok", side_effect=out.append):
+            MOD.main(["commit-check-counts"])
+            MOD.main(["commit-check-counts", "--days", "7"])
+        self.assertEqual(out[0]["total"], {"found": 2, "not_found": 2, "not_checked": 1})
+        self.assertEqual(out[0]["hits"], 5)
+        self.assertEqual(sorted(out[0]["per_day"]), ["2020-01-01", today])
+        self.assertEqual(out[1]["total"], {"found": 1, "not_found": 2, "not_checked": 1})
+        self.assertEqual(out[1]["per_day"], {today: {"found": 1, "not_found": 2, "not_checked": 1}})
+
+    def test_counts_without_a_log_are_zero(self):
+        out = []
+        with patch.dict(MOD.os.environ, self.env, clear=True), patch.object(MOD, "emit_ok", side_effect=out.append):
+            MOD.main(["commit-check-counts"])
+        self.assertEqual((out[0]["hits"], out[0]["total"]), (0, {}))
+
+    def test_send_in_test_stop_mode_is_refused_so_it_writes_no_log(self):
+        self.assertTrue(MOD.test_stop_refuses(["send", "x"], {"GXB_TEST_NO_REAL_IO": "1"}))
+
+
 if __name__ == "__main__":
     unittest.main()
