@@ -95,6 +95,69 @@ class TabSurfaceTest(unittest.TestCase):
         self.assertEqual(row["kind"], "pi")
 
 
+class SpawnLoadTest(unittest.TestCase):
+    def run_wait(self, limit, samples):
+        env = {} if limit is None else {"HERDR_SPAWN_LOAD_LIMIT": limit}
+        now = 0
+        reads, sleeps = [], []
+        samples = iter(samples)
+
+        def load():
+            reads.append(now)
+            sample = next(samples)
+            if isinstance(sample, OSError):
+                raise sample
+            return (500, sample, 500)  # the other averages must not matter
+
+        def sleep(seconds):
+            nonlocal now
+            sleeps.append(seconds)
+            now += seconds
+
+        err = io.StringIO()
+        with patch.dict(MOD.os.environ, env, clear=True), patch.object(MOD.os, "getloadavg", load), \
+             patch.object(MOD.time, "monotonic", lambda: now), patch.object(MOD.time, "sleep", sleep), \
+             patch.object(MOD.sys, "stderr", err):
+            MOD.wait_for_spawn_load()
+        return reads, sleeps, err.getvalue()
+
+    def test_default_polls_until_load_is_at_limit_and_announces_once(self):
+        self.assertEqual(self.run_wait(None, [85, 72, 40]),
+                         ([0, 10, 20], [10, 10], "waiting: load 85 over limit 40\n"))
+
+    def test_spawns_after_five_minutes_of_high_load(self):
+        self.assertEqual(self.run_wait("55", [70] * 30),
+                         (list(range(0, 300, 10)), [10] * 30, "waiting: load 70 over limit 55\n"))
+
+    def test_low_load_or_missing_load_data_does_not_wait(self):
+        for limit, samples in [("81.5", [80]), (None, [OSError()]), ("NaN", [40]), ("bad", [40])]:
+            with self.subTest(limit=limit, samples=samples):
+                self.assertEqual(self.run_wait(limit, samples), ([0], [], ""))
+
+    def test_zero_does_not_read_load(self):
+        self.assertEqual(self.run_wait("0", []), ([], [], ""))
+
+    def test_spawn_waits_before_creating_tab_except_for_explicit_handoff(self):
+        for flags, expected, extra in [([], ["wait", "create"], []),
+                                       (["--no-load-wait"], ["create"], []),
+                                       (["--", "--no-load-wait"], ["wait", "create"], ["--no-load-wait"])]:
+            with self.subTest(flags=flags):
+                order = []
+
+                def create(argv):
+                    self.assertEqual(argv[:2], ["tab", "create"])
+                    order.append("create")
+                    return {"tab": {"tab_id": "w0:t1"}, "root_pane": {"pane_id": "w0:p1"}}
+
+                with patch.object(MOD, "wait_for_spawn_load", side_effect=lambda: order.append("wait")), \
+                     patch.object(MOD, "resolve_workspace", return_value={"workspace_id": "w0"}), \
+                     patch.object(MOD, "herdr", side_effect=create), patch.object(MOD, "stop_auto_started"), \
+                     patch.object(MOD, "start_on_pane") as start, patch.object(MOD, "emit_ok"):
+                    MOD.cmd_spawn(["worker", "--workspace", "example", *flags])
+                    start.assert_called_once_with("worker", "pi", "w0:p1", extra=extra)
+                self.assertEqual(order, expected)
+
+
 class SenderPrefixTest(unittest.TestCase):
     def test_prefix_names_workspace_tab_and_label(self):
         env = {"HERDR_TAB_ID": "w0:tE", "HERDR_WORKSPACE_ID": "wH"}

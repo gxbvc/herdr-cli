@@ -63,6 +63,8 @@ Filters (in code): a client project (the tab's cwd, same test as the agy block) 
 
 Target is a **tab id** (`w0:t37`) or an agent **name**. `--kind` defaults to `pi`. `spawn` creates a tab (`--no-focus`) then starts the agent; `--index` moves it after start.
 
+Before creating the tab, `spawn` checks the 5-minute system load. Above `HERDR_SPAWN_LOAD_LIMIT` (default 40), it prints one waiting line to stderr and checks again every 10 seconds. It starts anyway after 5 minutes. `0` disables the check; an invalid limit uses the default. Use `spawn --no-load-wait` for an urgent handoff that needs a new tab. `start` does not wait.
+
 JSON: `{"ok":true,"data":...}` or `{"ok":false,"error":"...","code":"..."}`. `status --pretty` prints a table instead.
 
 ## status

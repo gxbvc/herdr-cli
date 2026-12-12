@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -78,8 +79,9 @@ send also looks up hex strings that follow a commit word (commit, main, live, me
 logs ONE line per hit (time, sender, repo folder, found / not_found / not_checked, length; never text) to
 ~/.local/state/herdr-cli/commit-check.log (HERDR_CLI_COMMIT_LOG overrides). Log only: it never changes or delays delivery.
 commit-check-counts prints the totals per result and per day.
-spawn always uses --no-focus. A star is a leading star
-emoji on the tab label (pios reads the same prefix). Index 0 is leftmost.
+spawn always uses --no-focus. It waits up to 5 minutes when the 5-minute load exceeds
+HERDR_SPAWN_LOAD_LIMIT (default 40, 0 disables it). Use --no-load-wait for urgent handoffs.
+A star is a leading star emoji on the tab label (pios reads the same prefix). Index 0 is leftmost.
 """
 
 
@@ -1343,6 +1345,33 @@ def stop_auto_started(tab_id, pane_id):
         raise
 
 
+def wait_for_spawn_load():
+    """Poll the kernel load without spawning a subprocess or changing JSON stdout."""
+    try:
+        limit = float(os.environ.get("HERDR_SPAWN_LOAD_LIMIT", "40"))
+    except ValueError:
+        limit = 40.0
+    if not math.isfinite(limit) or limit < 0:
+        limit = 40.0
+    if limit == 0:
+        return
+    deadline = time.monotonic() + 300
+    announced = False
+    while time.monotonic() < deadline:
+        try:
+            load = os.getloadavg()[1]
+        except OSError:
+            return  # no load data: preserve the old spawn behavior
+        if load <= limit:
+            return
+        if not announced:
+            print(f"waiting: load {load:g} over limit {limit:g}", file=sys.stderr, flush=True)
+            announced = True
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(10, remaining))
+
+
 def cmd_spawn(args):
     args, workspace = take_flag(args, "--workspace", True)
     args, kind = take_flag(args, "--kind", True)
@@ -1353,6 +1382,7 @@ def cmd_spawn(args):
     args, index = take_flag(args, "--index", True)
     validate_tier_args(tier, kind, args)
     args, extra = split_extra(args)
+    args, no_load_wait = take_flag(args, "--no-load-wait")
     name = parse_single_name(args, "spawn")
     if not workspace:
         raise HerdrError("spawn needs --workspace", "USAGE")
@@ -1371,6 +1401,8 @@ def cmd_spawn(args):
             else:
                 check_agy_workspace(workspace_row, kind)
             refuse_no_guard_kind(kind, name, None, bool(secrets), workspace_label=workspace_row.get("label"))
+    if not no_load_wait:
+        wait_for_spawn_load()
     created = herdr(tab_create_argv(workspace_id, cwd=cwd, label=label or name))
     tab = created.get("tab") or {}
     root = created.get("root_pane") or {}
