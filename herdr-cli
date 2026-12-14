@@ -468,6 +468,9 @@ def split_extra(args):
         extra = args[i + 1 :]
         args = args[:i]
     args, model = take_flag(args, "--model", True)
+    for name in (model, *(extra[i + 1] for i, a in enumerate(extra[:-1]) if a == "--model")):
+        if name and "codex" in DISABLED_PROVIDERS and re.match(r"(cliproxy-codex|openai-codex)/", str(name)):
+            raise HerdrError(f"{name} refused: {DISABLED_PROVIDERS['codex']}", "PROVIDER_DISABLED")
     if model:
         extra = ["--model", model, *extra]
     return args, extra
@@ -660,6 +663,13 @@ MANAGERS_ENV = "HERDR_CLI_MANAGERS"
 DISABLED_KINDS = {
     "agy": "agy is turned off (Christian, Nov 29): driving his personal Antigravity login from other agents can get his "
            "Google account suspended. Use pi/rpi (herdr-cli spawn --tier). Ask Misc before turning it back on",
+}
+# Providers paused by Christian: --tier never picks their rows and agent-usage-cli is not asked for them.
+# codex (Christian, Dec 14, 2026): he paused his OpenAI subscription in CLIProxy. Turn back on with the one command in
+# ~/projects/admin/plans/2026-12-14-codex-pause/README.md (ruby codex-auth.rb enable), then empty this dict.
+DISABLED_PROVIDERS = {
+    "codex": "Codex is PAUSED (Christian, Dec 14, 2026): his OpenAI subscription is turned off in CLIProxy. Use Claude through "
+             "cliproxy (--tier mid or smart) or Fireworks. Ask Misc before turning it back on",
 }
 PROJECTS_ENV = "HERDR_CLI_PROJECTS"
 
@@ -913,7 +923,7 @@ def fetch_usage():
     binary = os.environ.get(USAGE_ENV) or "agent-usage-cli"
     try:
         # Ask only for providers that are not turned off: agent-usage-cli's agy reader runs `agy -p /usage` (Nov 29).
-        wanted = [p for p in ("claude", "codex", "grok", "agy") if p not in DISABLED_KINDS]
+        wanted = [p for p in ("claude", "codex", "grok", "agy") if p not in DISABLED_KINDS and p not in DISABLED_PROVIDERS]
         done = subprocess.run([binary, "--provider", ",".join(wanted)], capture_output=True, text=True, timeout=90,
                               check=False)
         data = json.loads(done.stdout)["data"]
@@ -1189,7 +1199,8 @@ def choose_tier(tier, name, tab_id, cwd, secrets):
         aliases = ", ".join(f"{k}={v}" for k, v in TIER_ALIASES.items())
         raise HerdrError(f"--tier must be one of {', '.join(TIERS)} (aliases: {aliases})", "USAGE")
     table = load_tiers()
-    rows = [row for row in table["rows"] if row["tier"] == canon and row["kind"] not in DISABLED_KINDS]
+    rows = [row for row in table["rows"] if row["tier"] == canon and row["kind"] not in DISABLED_KINDS
+            and row["provider"] not in DISABLED_PROVIDERS]
     filters = []
     in_client, client_why = client_project(cwd)
     if not in_client:

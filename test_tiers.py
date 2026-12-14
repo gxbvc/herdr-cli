@@ -20,6 +20,8 @@ MOD = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(MOD)
 REAL_DISABLED = dict(MOD.DISABLED_KINDS)
 MOD.DISABLED_KINDS = {}  # most tests cover agy itself; DisabledKinds below checks the real off switch
+REAL_DISABLED_PROVIDERS = dict(MOD.DISABLED_PROVIDERS)
+MOD.DISABLED_PROVIDERS = {}  # most tests cover Codex rows; CodexPauseTest checks the real pause
 REAL_FETCH_COOLDOWNS = MOD.fetch_cooldowns
 MOD.fetch_cooldowns = lambda: ([], None)  # never call the real CLIProxy list; the cooldown tests patch it
 
@@ -462,6 +464,26 @@ class TierStartTest(TierWorld):
             self.start(["lane", "--tier", "a"], "wT:t1", usage=usage, started=started)
         self.assertTrue(started)
         self.assertNotEqual(started[0][1], "agy")
+
+    def test_codex_pause_is_never_picked_even_with_the_most_quota(self):
+        """Christian, Dec 14: Codex is paused. With the real switch on, no tier picks a codex row, even with the most quota."""
+        self.assertIn("codex", REAL_DISABLED_PROVIDERS)
+        for tier in ("s", "a", "b", "c"):
+            started = []
+            usage = usage_json(claude=(30, 30), codex=99, grok=10, agy=(10, 10))
+            with patch.object(MOD, "DISABLED_PROVIDERS", REAL_DISABLED_PROVIDERS):
+                self.start(["lane", "--tier", tier], "wT:t1", usage=usage, started=started)
+            self.assertTrue(started, tier)
+            self.assertNotIn("codex", " ".join(started[0][2]), tier)
+
+    def test_codex_pause_refuses_an_explicit_codex_model(self):
+        with patch.object(MOD, "DISABLED_PROVIDERS", REAL_DISABLED_PROVIDERS):
+            for model in ("cliproxy-codex/gpt-6.2-sol", "openai-codex/gpt-6-sol"):
+                with self.assertRaises(MOD.HerdrError) as caught:
+                    MOD.split_extra(["lane", "--model", model])
+                self.assertEqual(caught.exception.code, "PROVIDER_DISABLED")
+            self.assertEqual(MOD.split_extra(["lane", "--model", "cliproxy/claude-sonnet-5-5"])[1],
+                             ["--model", "cliproxy/claude-sonnet-5-5"])
 
     def test_disabled_agy_explicit_kind_is_refused_and_nothing_starts(self):
         with patch.object(MOD, "DISABLED_KINDS", REAL_DISABLED):
