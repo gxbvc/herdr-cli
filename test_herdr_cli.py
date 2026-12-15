@@ -1199,27 +1199,58 @@ class CommitCheckTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.log = Path(self.tmp.name) / "state" / "commit-check.log"
-        self.env = {"HERDR_CLI_COMMIT_LOG": str(self.log), "HERDR_TAB_ID": "w0:t9"}
+        self.roots = Path(self.tmp.name) / "roots"
+        for name in ("alpha", "beta", "zeta-app"):
+            (self.roots / name / ".git").mkdir(parents=True)
+        (self.roots / "plain-folder").mkdir()   # no .git: not a repo
+        self.alpha, self.beta, self.zeta = (str(self.roots / n) for n in ("alpha", "beta", "zeta-app"))
+        self.env = {"HERDR_CLI_COMMIT_LOG": str(self.log), "HERDR_TAB_ID": "w0:t9",
+                    "HERDR_CLI_COMMIT_ROOTS": str(self.roots)}
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def git(self, repo="/work/myrepo", known=(), toplevel_code=0, raises=None):
-        """A fake run_git: rev-parse answers the repo path, cat-file -e finds the ids in `known`."""
+    def git(self, repo="/work/myrepo", known=(), toplevel_code=0, raises=None, other=None, fetch_adds=None):
+        """A fake run_git. rev-parse answers the sender repo path. `cat-file --batch-check` in a repo answers from that
+        repo's ids: `known` for the sender repo, `other` {path: ids} for the rest. `fetch` adds `fetch_adds` {path: ids}."""
         self.git_calls = []
+        other = {k: set(v) for k, v in (other or {}).items()}
+        for path, ids in other.items():
+            for value in ids:
+                self.put(path, value)
+        self.fetch_ids = fetch_adds or {}
+        # a fetched id lands in the object store like a real fetch would
+        self.put_on_fetch = lambda path: [self.put(path, v) for v in self.fetch_ids.get(path, ())]
 
-        def fake(args, timeout):
-            self.git_calls.append(list(args))
+        def fake(args, timeout, cwd=None, input=None):
+            self.git_calls.append((list(args), cwd))
             if raises:
                 raise raises
             if args[0] == "rev-parse":
                 return (toplevel_code, repo + "\n" if toplevel_code == 0 else "fatal: not a git repository\n")
-            value = args[2].split("^")[0]
-            if value in known:
+            if args[0] == "fetch":
+                for path, ids in (fetch_adds or {}).items():
+                    if path == cwd:
+                        other.setdefault(path, set()).update(ids)
+                        self.put_on_fetch(path)
                 return 0, ""
-            return 128, f"fatal: Not a valid object name {args[2]}\n"
+            ids = set(known) if cwd in (None, repo) else other.get(cwd, set())
+            out = []
+            for line in input.splitlines():
+                value = line.split("^")[0]
+                out.append("a" * 40 + " commit 230" if value in ids else f"{line} missing")   # git shows the full id when found
+            return 0, "\n".join(out) + "\n"
 
         return fake
+
+    def put(self, repo_path, value):
+        """A loose object file named like an object id that starts with `value`."""
+        folder = Path(repo_path) / ".git" / "objects" / value[:2]
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / (value[2:] + "0" * (38 - len(value[2:])))).write_text("x")
+
+    def lookups(self):
+        return [c for c in self.git_calls if c[0][0] == "cat-file"]
 
     def send(self, text, run_git=None, extra=(), patches=()):
         sent = []
@@ -1282,8 +1313,10 @@ class CommitCheckTest(unittest.TestCase):
         self.assertEqual(len(row), 1)
         self.assertEqual((row[0]["result"], row[0]["length"], row[0]["repo"], row[0]["sender"]),
                          ("found", 8, "myrepo", "w0:t9"))
-        self.assertIn("rev-parse", self.git_calls[0])
-        self.assertEqual(self.git_calls[1], ["cat-file", "-e", self.SHA + "^{commit}"])
+        self.assertEqual((row[0]["found_in"], row[0]["step"]), ("myrepo", "sender"))
+        self.assertIn("rev-parse", self.git_calls[0][0])
+        self.assertEqual(self.git_calls[1][0], ["cat-file", "--batch-check"])
+        self.assertEqual(len(self.lookups()), 1)   # found in the sender repo: no other repo is read
 
     def test_hit_after_merged_not_found_is_logged_and_the_message_is_unchanged(self):
         text = f"PR 41 merged {self.SHA}"
@@ -1296,27 +1329,128 @@ class CommitCheckTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual((self.lines(), self.git_calls), ([], []))
 
-    def test_no_repo_is_not_checked(self):
-        code, sent = self.send(f"commit {self.SHA}", self.git(toplevel_code=128))
+    def test_no_sender_repo_still_searches_every_repo(self):
+        code, sent = self.send(f"commit {self.SHA}", self.git(toplevel_code=128, other={self.beta: {self.SHA}}))
         self.assertEqual(code, 0)
         row = self.lines()
-        self.assertEqual((row[0]["result"], row[0]["repo"]), ("not_checked", "none"))
+        self.assertEqual((row[0]["result"], row[0]["repo"], row[0]["found_in"], row[0]["step"]),
+                         ("found", "none", "beta", "all"))
+        self.assertEqual([c[1] for c in self.lookups()], [self.beta])   # only the repo whose store holds the prefix
+
+    def test_a_commit_in_another_repo_is_found_by_the_all_repos_step(self):
+        self.send(f"commit {self.SHA}", self.git(other={self.zeta: {self.SHA}}))
+        row = self.lines()[0]
+        self.assertEqual((row["result"], row["found_in"], row["step"]), ("found", "zeta-app", "all"))
+
+    def test_a_repo_named_in_the_message_is_searched_before_the_rest(self):
+        self.send(f"zeta-app merged {self.SHA}", self.git(other={self.zeta: {self.SHA}, self.alpha: {self.SHA}}))
+        row = self.lines()[0]
+        self.assertEqual((row["found_in"], row["step"]), ("zeta-app", "named"))
+        self.assertEqual([c[1] for c in self.lookups()], ["/work/myrepo", self.zeta])   # found: the rest is not read
+
+    def test_all_repos_step_first_repo_by_name_wins(self):
+        self.send(f"commit {self.SHA}", self.git(other={self.zeta: {self.SHA}, self.beta: {self.SHA}}))
+        self.assertEqual(self.lines()[0]["found_in"], "beta")
+
+    def test_owner_slash_repo_names_a_repo(self):
+        repos = [("zeta-app", "/p"), ("alpha", "/q"), ("hq", "/r")]
+        self.assertEqual(MOD.named_repos("gxbvc/Zeta-App.git commit x, alpha-two, alpha", repos), ["zeta-app", "alpha"])
+        self.assertEqual(MOD.named_repos("hq is two letters", repos), [])
+
+    def test_not_found_anywhere_fetches_each_named_repo_once_and_looks_again(self):
+        text = f"zeta-app commit {self.SHA}"
+        self.send(text, self.git(fetch_adds={self.zeta: {self.SHA}}))
+        row = self.lines()[0]
+        self.assertEqual((row["result"], row["found_in"], row["step"]), ("found", "zeta-app", "fetched"))
+        self.assertEqual([c for c in self.git_calls if c[0][0] == "fetch"][0][1], self.zeta)
+        # a second send inside the gap does not fetch again
+        self.send(text, self.git(fetch_adds={self.zeta: {self.SHA}}))
+        self.assertEqual([c for c in self.git_calls if c[0][0] == "fetch"], [])
+        self.assertEqual(self.lines()[1]["result"], "not_found")
+
+    def test_no_fetch_when_the_message_names_no_repo(self):
+        self.send(f"commit {self.SHA}", self.git())
+        self.assertEqual([c for c in self.git_calls if c[0][0] == "fetch"], [])
+        self.assertEqual(self.lines()[0]["result"], "not_found")
+
+    def test_no_fetch_when_the_commit_was_found(self):
+        self.send(f"zeta-app commit {self.SHA}", self.git(other={self.zeta: {self.SHA}}))
+        self.assertEqual([c for c in self.git_calls if c[0][0] == "fetch"], [])
+
+    def test_an_ambiguous_short_id_is_not_checked_and_never_fetched(self):
+        def fake(args, timeout, cwd=None, input=None):
+            if args[0] == "rev-parse":
+                return 0, "/work/myrepo\n"
+            self.git_calls.append((list(args), cwd))
+            return 0, "".join(f"{l} ambiguous\n" if cwd == "/work/myrepo" else f"{l} missing\n" for l in input.splitlines())
+        self.git_calls = []
+        self.send(f"zeta-app commit {self.SHA}", fake)
+        self.assertEqual(self.lines()[0]["result"], "not_checked")
+        self.assertEqual([c for c in self.git_calls if c[0][0] == "fetch"], [])
+
+    def test_one_lookup_per_repo_for_all_hits(self):
+        self.send("commit abc1234d, merged bcd2345e", self.git(known=("abc1234d",), other={self.beta: {"bcd2345e"}}))
+        rows = self.lines()
+        self.assertEqual([(r["result"], r["found_in"]) for r in rows], [("found", "myrepo"), ("found", "beta")])
+        self.assertEqual([c[1] for c in self.lookups()], ["/work/myrepo", self.beta])   # alpha holds neither id: not run
+
+    def test_prefix_scan_reads_loose_objects_and_real_pack_index_files(self):
+        repo = Path(self.tmp.name) / "real"
+        repo.mkdir()
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "one"], ["commit", "-q", "--allow-empty", "-m", "two"]):
+            subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+        shas = subprocess.run(["git", "rev-list", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.split()
+        dirs = MOD.object_dirs(str(repo))
+        for sha in shas:   # loose
+            for length in (7, 8, 13, 40):
+                self.assertTrue(MOD.prefix_in_objects(dirs, sha[:length]), (sha, length))
+        self.assertFalse(MOD.prefix_in_objects(dirs, "0" * 7))
+        subprocess.run(["git", "gc", "-q"], cwd=repo, env=env, check=True)   # packed
+        self.assertEqual(list((repo / ".git" / "objects").glob("??/*")), [])
+        for sha in shas:
+            for length in (7, 9, 40):
+                self.assertTrue(MOD.prefix_in_objects(dirs, sha[:length]), (sha, length))
+        self.assertFalse(MOD.prefix_in_objects(dirs, "0" * 7))
+        self.assertFalse(MOD.prefix_in_objects(dirs, shas[0][:6] + "z".replace("z", "0" if shas[0][6] != "0" else "1")))
+        # a linked worktree reads the main repo's objects
+        subprocess.run(["git", "worktree", "add", "-q", str(Path(self.tmp.name) / "wt"), "-b", "x"], cwd=repo, env=env, check=True)
+        self.assertTrue(MOD.prefix_in_objects(MOD.object_dirs(str(Path(self.tmp.name) / "wt")), shas[0][:8]))
+
+    def test_not_a_repo_folder_is_not_searched(self):
+        self.assertEqual([n for n, _ in MOD.git_repos() if n == "plain-folder"], [])
+        with patch.dict(MOD.os.environ, self.env, clear=True):
+            self.assertEqual([n for n, _ in MOD.git_repos()], ["alpha", "beta", "zeta-app"])
 
     def test_timeout_is_not_checked_and_the_send_still_goes(self):
         text = f"commit {self.SHA}"
-        code, sent = self.send(text, self.git(raises=subprocess.TimeoutExpired("git", 0.5)))
+        good = self.git(known=())
+
+        def slow(args, timeout, cwd=None, input=None):   # the sender repo answers rev-parse, then its lookup times out
+            if args[0] == "cat-file":
+                raise subprocess.TimeoutExpired("git", 0.5)
+            return good(args, timeout, cwd, input)
+        code, sent = self.send(text, slow)
         self.assertEqual((code, sent), (0, [text]))
         self.assertEqual([r["result"] for r in self.lines()], ["not_checked"])
+        # git missing altogether: the object stores are still read, and no repo holds the id
+        code, sent = self.send(text, self.git(raises=subprocess.TimeoutExpired("git", 0.5)))
+        self.assertEqual((code, sent), (0, [text]))
+        self.assertEqual([r["result"] for r in self.lines()][1:], ["not_found"])
 
-    def test_the_budget_is_for_all_hits_together(self):
-        with patch.object(MOD, "run_git", side_effect=self.git(known=("abc1234d",))), \
-             patch.object(MOD, "COMMIT_CHECK_BUDGET_S", 0):
-            self.assertEqual(MOD.check_commits(["abc1234d", "bcd2345e"]), [("not_checked", "myrepo")] * 2)
-        ticks = iter([0.0, 0.1, 0.2, 0.7, 0.8])  # deadline 0.5: the second lookup starts too late
-        with patch.object(MOD, "run_git", side_effect=self.git(known=("abc1234d", "bcd2345e"))), \
-             patch.object(MOD.time, "monotonic", side_effect=lambda: next(ticks)):
-            self.assertEqual(MOD.check_commits(["abc1234d", "bcd2345e"]),
-                             [("found", "myrepo"), ("not_checked", "myrepo")])
+    def test_the_budget_is_for_all_repos_together(self):
+        with patch.dict(MOD.os.environ, self.env, clear=True):
+            with patch.object(MOD, "run_git", side_effect=self.git(known=("abc1234d",))), \
+                 patch.object(MOD, "COMMIT_CHECK_BUDGET_S", 0):
+                self.assertEqual(MOD.check_commits(["abc1234d", "bcd2345e"]),
+                                 [("not_checked", "myrepo", None, None)] * 2)
+            # clock: deadline 2.0; the sender repo answers at 0.2, the next repo starts too late
+            ticks = iter([0.0, 0.1, 0.2, 0.3, 2.5, 2.6, 2.7, 2.8, 2.9, 3.0])
+            with patch.object(MOD, "run_git", side_effect=self.git(known=("abc1234d",))), \
+                 patch.object(MOD.time, "monotonic", side_effect=lambda: next(ticks, 9.0)):
+                got = MOD.check_commits(["abc1234d", "bcd2345e"])
+        self.assertEqual(got[0], ("found", "myrepo", "myrepo", "sender"))
+        self.assertEqual(got[1][0], "not_checked")   # a miss in some repos, the rest unread: not proof
 
     def test_an_exception_in_the_check_does_not_stop_the_send(self):
         text = f"commit {self.SHA}"
@@ -1352,7 +1486,7 @@ class CommitCheckTest(unittest.TestCase):
         for secret in ("PRIVATE-WORDS", "client", self.SHA, "0123456789abcdef", "w0:t5"):
             self.assertNotIn(secret, raw)
         for row in self.lines():
-            self.assertEqual(sorted(row), ["length", "repo", "result", "sender", "time"])
+            self.assertEqual(sorted(row), ["found_in", "length", "repo", "result", "sender", "step", "time"])
         self.assertEqual(sorted(r["length"] for r in self.lines()), [8, 16])
         self.assertEqual(oct(self.log.stat().st_mode & 0o777), "0o600")
 
@@ -1374,6 +1508,22 @@ class CommitCheckTest(unittest.TestCase):
         self.assertEqual(sorted(out[0]["per_day"]), ["2020-01-01", today])
         self.assertEqual(out[1]["total"], {"found": 1, "not_found": 2, "not_checked": 1})
         self.assertEqual(out[1]["per_day"], {today: {"found": 1, "not_found": 2, "not_checked": 1}})
+        self.assertEqual(out[1]["not_found_share_of_checked"], round(2 / 3, 4))
+        self.assertEqual(out[1]["found_in"], {})   # old rows carry no found_in
+
+    def test_counts_show_found_in_per_repo_and_step(self):
+        self.log.parent.mkdir(parents=True)
+        today = MOD.time.strftime("%Y-%m-%dT10:00:00")
+        rows = [("found", "cloud", "mailboxes", "all"), ("found", "cloud", "mailboxes", "named"),
+                ("found", "cloud", "cloud", "sender"), ("not_found", "cloud", None, None)]
+        self.log.write_text("\n".join(json.dumps({"time": today, "sender": "x", "repo": r, "result": res, "length": 8,
+                                                  "found_in": f, "step": s}) for res, r, f, s in rows) + "\n")
+        out = []
+        with patch.dict(MOD.os.environ, self.env, clear=True), patch.object(MOD, "emit_ok", side_effect=out.append):
+            MOD.main(["commit-check-counts"])
+        self.assertEqual(out[0]["found_in"], {"mailboxes": 2, "cloud": 1})
+        self.assertEqual(out[0]["found_step"], {"all": 1, "named": 1, "sender": 1})
+        self.assertEqual(out[0]["by_sender_repo"], {"cloud": {"found": 3, "not_found": 1}})
 
     def test_counts_without_a_log_are_zero(self):
         out = []

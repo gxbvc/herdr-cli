@@ -75,10 +75,11 @@ herdr lists on the pane: SIGTERM to its exact PIDs from herdr process-info (neve
 prompt. It refuses and types nothing when it cannot read the processes or the prompt does not come back (REPLACE_NO_PROMPT),
 when the program is not a listed agent (REPLACE_NOT_AGENT), or when the agent runs this command (REPLACE_OWN_AGENT).
 --dry-run prints the pick (and the pane's agent, prompt state and the PIDs --replace would stop); nothing is stopped or started.
-send also looks up hex strings that follow a commit word (commit, main, live, merged, deployed, head, sha) in the sender's repo and
-logs ONE line per hit (time, sender, repo folder, found / not_found / not_checked, length; never text) to
-~/.local/state/herdr-cli/commit-check.log (HERDR_CLI_COMMIT_LOG overrides). Log only: it never changes or delays delivery.
-commit-check-counts prints the totals per result and per day.
+send also looks up hex strings that follow a commit word (commit, main, live, merged, deployed, head, sha) in the sender's repo, then
+the repos the message names, then every git repo under ~/projects and ~/tools (one fetch of a named repo if nothing holds it), and
+logs ONE line per hit (time, sender, repo folder, found / not_found / not_checked, length, found_in repo, step; never text) to
+~/.local/state/herdr-cli/commit-check.log (HERDR_CLI_COMMIT_LOG overrides). Log only: it never changes the message; it runs after delivery.
+commit-check-counts prints the totals per result, per day, found_in per repo and the share of not_found among checked hits.
 spawn always uses --no-focus. It waits up to 5 minutes when the 5-minute load exceeds
 HERDR_SPAWN_LOAD_LIMIT (default 40, 0 disables it). Use --no-load-wait for urgent handoffs.
 A star is a leading star emoji on the tab label (pios reads the same prefix). Index 0 is leftmost.
@@ -1744,8 +1745,12 @@ COMMIT_SEP = r"[\s:=`'\"(\[#@-]+"
 COMMIT_HIT = re.compile(
     r"\b(?:" + "|".join(COMMIT_WORDS) + r")\b(?:" + COMMIT_SEP + r"(?![0-9a-f]+\b)[a-z]{1,10}\b){0,2}" + COMMIT_SEP
     + r"(?<![0-9a-z])([0-9a-f]{7,40})(?![0-9a-z])", re.IGNORECASE)
-COMMIT_CHECK_BUDGET_S = 0.5   # all git calls of one send together
+COMMIT_CHECK_BUDGET_S = 2.0   # all local git calls of one send together
+COMMIT_FETCH_BUDGET_S = 5.0   # the one fetch of a repo the message names, only when nothing was found anywhere
+COMMIT_FETCH_MIN_GAP_S = 300  # no second fetch of the same repo inside this time
 COMMIT_CHECK_MAX_HITS = 20
+COMMIT_REPO_ROOTS = ("~/projects", "~/tools")   # every git repo one level below these is searched
+COMMIT_ROOTS_ENV = "HERDR_CLI_COMMIT_ROOTS"      # colon list; tests and odd machines
 COMMIT_LOG_ENV = "HERDR_CLI_COMMIT_LOG"
 
 
@@ -1767,44 +1772,265 @@ def commit_log_path():
     return Path(os.path.expanduser(value)) if value else Path.home() / ".local/state/herdr-cli/commit-check.log"
 
 
-def run_git(args, timeout):
-    """(returncode, stderr) of a git command in the sender's cwd; never prompts, never fetches."""
+def run_git(args, timeout, cwd=None, input=None):
+    """(returncode, stderr + stdout) of a git command in `cwd` (default: the sender's cwd); never prompts."""
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
-    done = subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout, env=env)
+    done = subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd, input=input)
     return done.returncode, (done.stderr or "") + (done.stdout or "")
 
 
-def check_commits(hits):
-    """[(result, repo folder name)] for each hit: found, not_found or not_checked. `git cat-file -e ID^{commit}` in the
-    sender's repo. That object store already holds every fetched branch (forgejo/main, origin/main), and nothing is
-    fetched. The whole check stops after COMMIT_CHECK_BUDGET_S; hits left over are not_checked."""
+def git_repos():
+    """[(folder name, path)] of every git repo one level below COMMIT_REPO_ROOTS, sorted by name. Only a directory listing
+    and a .git test: a few milliseconds, so no cache file is kept."""
+    env = os.environ.get(COMMIT_ROOTS_ENV, "").strip()
+    roots = [r for r in env.split(":") if r] if env else list(COMMIT_REPO_ROOTS)
+    repos = {}
+    for root in roots:
+        root = os.path.expanduser(root)
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(root, name)
+            if not name.startswith(".") and os.path.exists(os.path.join(path, ".git")):
+                repos.setdefault(name, path)
+    return sorted(repos.items())
+
+
+def named_repos(text, repos):
+    """Repos the message names: a repo folder name as a whole word, or the repo part of owner/repo. Folder names of 3
+    letters or more only."""
+    known = {name.lower(): name for name, _ in repos if len(name) >= 3}
+    found = []
+    for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?", text):
+        name = known.get(token.split("/")[-1].lower().removesuffix(".git"))
+        if name and name not in found:
+            found.append(name)
+    return found
+
+
+def object_dirs(repo_path):
+    """The object folders of a repo: its own (a linked worktree uses the main repo's, through commondir) and the ones
+    named in objects/info/alternates."""
+    git_dir = os.path.join(repo_path, ".git")
+    try:
+        if os.path.isfile(git_dir):
+            with open(git_dir) as handle:
+                text = handle.read().strip()
+            git_dir = text.split(":", 1)[1].strip() if text.startswith("gitdir:") else git_dir
+            if not os.path.isabs(git_dir):
+                git_dir = os.path.join(repo_path, git_dir)
+        common = os.path.join(git_dir, "commondir")
+        if os.path.isfile(common):
+            with open(common) as handle:
+                rel = handle.read().strip()
+            git_dir = rel if os.path.isabs(rel) else os.path.normpath(os.path.join(git_dir, rel))
+    except OSError:
+        return []
+    dirs, queue = [], [os.path.join(git_dir, "objects")]
+    while queue and len(dirs) < 8:
+        current = queue.pop(0)
+        if current in dirs:
+            continue
+        dirs.append(current)
+        try:
+            with open(os.path.join(current, "info", "alternates")) as handle:
+                alternates = handle.read().splitlines()
+            for line in alternates:
+                if line.strip() and not line.startswith("#"):
+                    queue.append(line.strip() if os.path.isabs(line.strip()) else os.path.join(current, line.strip()))
+        except OSError:
+            pass
+    return dirs
+
+
+def prefix_in_pack_index(path, low, high):
+    """True if a version 2 pack .idx file lists an object id between the two 20-byte keys."""
+    import mmap
+    with open(path, "rb") as handle:
+        try:
+            data = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+        except ValueError:  # empty file
+            return False
+    try:
+        if data[:8] != b"\xfftOc\x00\x00\x00\x02":
+            return False
+        fan = lambda i: int.from_bytes(data[8 + 4 * i:12 + 4 * i], "big")
+        first = low[0]
+        lo, hi = (fan(first - 1) if first else 0), fan(first)
+        base = 8 + 1024
+        while lo < hi:   # first id >= low
+            mid = (lo + hi) // 2
+            if data[base + 20 * mid:base + 20 * mid + 20] < low:
+                lo = mid + 1
+            else:
+                hi = mid
+        total = fan(255)
+        return lo < total and data[base + 20 * lo:base + 20 * lo + 20] <= high
+    finally:
+        data.close()
+
+
+def prefix_in_objects(object_folders, prefix):
+    """True if any object folder (loose files, pack index files) holds an object id that starts with the hex prefix."""
+    padded = prefix.ljust(40, "0"), prefix.ljust(40, "f")
+    low, high = bytes.fromhex(padded[0]), bytes.fromhex(padded[1])
+    for folder in object_folders:
+        try:
+            if any(name.startswith(prefix[2:]) for name in os.listdir(os.path.join(folder, prefix[:2]))):
+                return True
+        except OSError:
+            pass
+        try:
+            packs = [n for n in os.listdir(os.path.join(folder, "pack")) if n.endswith(".idx")]
+        except OSError:
+            continue
+        for pack in packs:
+            try:
+                if prefix_in_pack_index(os.path.join(folder, "pack", pack), low, high):
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
+def lookup_commits(path, values, timeout):
+    """{value: 'found' | 'missing' | 'ambiguous'} for the ids, one `git cat-file --batch-check` in the repo at `path`.
+    Empty dict when git fails (not a repo, timeout)."""
+    code, out = run_git(["cat-file", "--batch-check"], timeout, cwd=path,
+                        input="".join(v + "^{commit}\n" for v in values))
+    # One answer line per input line, in order. A found line shows the full object id, not the input, so the answers
+    # are matched by position. Lines that are not answers (git hints on stderr) are skipped.
+    answers = []
+    for line in out.splitlines():
+        name, _, rest = line.strip().partition(" ")
+        if rest in ("missing", "ambiguous"):
+            answers.append(rest)
+        elif re.fullmatch(r"commit \d+", rest) and re.fullmatch(r"[0-9a-f]{40,64}", name):
+            answers.append("found")
+    return dict(zip(values, answers)) if len(answers) == len(values) else {}
+
+
+def fetch_named(name, path, deadline):
+    """One `git fetch` of a repo the message names, at most once per COMMIT_FETCH_MIN_GAP_S. True if it ran and worked."""
+    stamp_dir = commit_log_path().parent / "fetched"
+    stamp = stamp_dir / name
+    try:
+        if time.time() - stamp.stat().st_mtime < COMMIT_FETCH_MIN_GAP_S:
+            return False
+    except OSError:
+        pass
+    stamp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stamp.touch()  # before the fetch: a slow or failing fetch is not retried at once
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return False
+    try:
+        code, _ = run_git(["fetch", "--quiet", "--no-tags", "--all"], left, cwd=path)
+    except Exception:
+        return False
+    return code == 0
+
+
+def check_commits(hits, text=""):
+    """[(result, sender repo folder name, found_in, step)] for each hit. Result is found, not_found or not_checked.
+    Search order (Overseer, Dec 15, Tasks 15412): 1. the sender's repo (`git rev-parse` in its cwd); 2. every repo the
+    message names; 3. every git repo under COMMIT_REPO_ROOTS. The first repo that holds the commit wins: `found_in` is
+    its folder name and `step` is sender, named or all. A commit found nowhere is looked for once more after ONE fetch
+    of each named repo (at most two; step fetched). Local lookups stop after COMMIT_CHECK_BUDGET_S, the fetch after
+    COMMIT_FETCH_BUDGET_S; a hit not settled then is not_checked. Ambiguous short ids are not_checked."""
     deadline = time.monotonic() + COMMIT_CHECK_BUDGET_S
-    unchecked = [("not_checked", "none")] * len(hits)
+    sender_repo, sender_path = "none", None
     try:
         code, out = run_git(["rev-parse", "--show-toplevel"], max(0.01, deadline - time.monotonic()))
+        if code == 0 and out.strip():
+            sender_path = out.strip().splitlines()[0]
+            sender_repo = os.path.basename(sender_path) or "none"
     except Exception:
-        return unchecked
-    if code != 0 or not out.strip():
-        return unchecked
-    repo = os.path.basename(out.strip().splitlines()[0]) or "none"
-    results = []
-    for value in hits:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            results.append(("not_checked", repo))
-            continue
+        pass
+    repos = git_repos()
+    paths = dict(repos)
+    named = named_repos(text, repos)
+    order = ([(sender_repo, sender_path, "sender")] if sender_path else [])
+    order += [(n, paths[n], "named") for n in named if paths[n] != sender_path]
+    order += [(n, p, "all") for n, p in repos if p != sender_path and n not in named]
+    state = {v: ["not_checked", None, None] for v in hits}   # result, found_in, step
+    todo, ambiguous = list(hits), set()
+
+    def search(repo_name, repo_path, step, until):
+        nonlocal todo
+        left = until - time.monotonic()
+        if left <= 0 or not todo:
+            return False
         try:
-            code, out = run_git(["cat-file", "-e", value + "^{commit}"], left)
+            answers = lookup_commits(repo_path, todo, left)
         except Exception:  # timeout, git missing
-            results.append(("not_checked", repo))
-            continue
-        if code == 0:
-            results.append(("found", repo))
-        elif "Not a valid object name" in out:
-            results.append(("not_found", repo))
-        else:  # not a repo, ambiguous short id, any other git error
-            results.append(("not_checked", repo))
-    return results
+            return False
+        for value, answer in answers.items():
+            if answer == "found":
+                state[value] = ["found", repo_name, step]
+            elif answer == "ambiguous":
+                ambiguous.add(value)
+            elif answer == "missing" and state[value][0] == "not_checked":
+                state[value][0] = "not_found"   # clean miss so far; any later hit overrides it
+        todo = [v for v in todo if state[v][0] != "found"]
+        return True
+
+    def search_all(group, until):
+        """Step 3. About 320 repos: one git call each would cost seconds of CPU per send. So read the object stores
+        directly (loose folder names and pack index files: a few ms for all repos), keep the repos whose store holds an
+        id with this prefix, and confirm only those with git (it must be a commit, and not ambiguous). Repos are tried
+        in name order. No repo holds the prefix: a clean miss."""
+        nonlocal todo
+        if not group or not todo:
+            return True
+        stores = {}
+        for name, path in group:
+            if time.monotonic() >= until:
+                return False
+            stores[name] = object_dirs(path)
+        for value in list(todo):
+            for name, path in group:
+                if time.monotonic() >= until:
+                    return False
+                if not prefix_in_objects(stores[name], value.lower()):
+                    continue
+                try:
+                    answer = lookup_commits(path, [value], max(0.05, until - time.monotonic())).get(value)
+                except Exception:
+                    return False
+                if answer == "found":
+                    state[value] = ["found", name, "all"]
+                    break
+                if answer == "ambiguous":
+                    ambiguous.add(value)
+            if state[value][0] == "not_checked":
+                state[value][0] = "not_found"
+        todo = [v for v in todo if state[v][0] != "found"]
+        return True
+
+    ran_all = True
+    for repo_name, repo_path, step in [o for o in order if o[2] != "all"]:
+        if not todo:
+            break
+        if not search(repo_name, repo_path, step, deadline):
+            ran_all = False
+            if deadline - time.monotonic() <= 0:
+                break
+    if todo and ran_all:
+        ran_all = search_all([(n, p) for n, p, step in order if step == "all"], deadline)
+    for value in todo:   # a repo was skipped (budget), or a short id fits two commits: a miss is not proof
+        if state[value][0] == "not_found" and (not ran_all or value in ambiguous):
+            state[value][0] = "not_checked"
+    fetch_deadline = time.monotonic() + COMMIT_FETCH_BUDGET_S
+    if any(state[v][0] == "not_found" for v in todo):
+        for name in named[:2]:
+            if not todo:
+                break
+            if fetch_named(name, paths[name], fetch_deadline):
+                search(name, paths[name], "fetched", fetch_deadline)
+    return [(state[v][0], sender_repo, state[v][1], state[v][2]) for v in hits]
 
 
 def commit_check(text):
@@ -1813,11 +2039,12 @@ def commit_check(text):
         hits = commit_hits(text)
         if not hits:
             return
-        results = check_commits(hits)
+        results = check_commits(hits, text)
         sender = sender_id()
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
-        lines = [json.dumps({"time": stamp, "sender": sender, "repo": repo, "result": result, "length": len(value)},
-                            separators=(",", ":")) for value, (result, repo) in zip(hits, results)]
+        lines = [json.dumps({"time": stamp, "sender": sender, "repo": repo, "result": result, "length": len(value),
+                             "found_in": found_in, "step": step}, separators=(",", ":"))
+                 for value, (result, repo, found_in, step) in zip(hits, results)]
         path = commit_log_path()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -1839,7 +2066,7 @@ def cmd_commit_check_counts(args):
     except ValueError:
         raise HerdrError("--days needs a whole number", "USAGE")
     first_day = time.strftime("%Y-%m-%d", time.localtime(time.time() - (limit - 1) * 86400)) if limit else None
-    total, per_day = {}, {}
+    total, per_day, found_in, steps, by_sender = {}, {}, {}, {}, {}
     try:
         lines = commit_log_path().read_text().splitlines()
     except OSError:
@@ -1853,9 +2080,19 @@ def cmd_commit_check_counts(args):
         if first_day and day < first_day:
             continue
         total[result] = total.get(result, 0) + 1
+        by_sender.setdefault(str(row.get("repo")), {})
+        by_sender[str(row.get("repo"))][result] = by_sender[str(row.get("repo"))].get(result, 0) + 1
+        if result == "found" and row.get("found_in"):   # rows from before the widened check have no found_in
+            found_in[row["found_in"]] = found_in.get(row["found_in"], 0) + 1
+            steps[row.get("step")] = steps.get(row.get("step"), 0) + 1
         per_day.setdefault(day, {})
         per_day[day][result] = per_day[day].get(result, 0) + 1
-    return emit_ok({"days": limit, "hits": sum(total.values()), "total": total, "per_day": dict(sorted(per_day.items()))})
+    checked = total.get("found", 0) + total.get("not_found", 0)
+    return emit_ok({"days": limit, "hits": sum(total.values()), "total": total,
+                    "not_found_share_of_checked": round(total.get("not_found", 0) / checked, 4) if checked else None,
+                    "found_in": dict(sorted(found_in.items(), key=lambda kv: -kv[1])), "found_step": steps,
+                    "by_sender_repo": dict(sorted(by_sender.items(), key=lambda kv: -sum(kv[1].values()))[:15]),
+                    "per_day": dict(sorted(per_day.items()))})
 
 
 def guard_shell_send(target, pane_id):
