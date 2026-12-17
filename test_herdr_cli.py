@@ -2,7 +2,7 @@
 import unittest
 import os
 import json
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 import tempfile
 import io
 import subprocess
@@ -1533,6 +1533,94 @@ class CommitCheckTest(unittest.TestCase):
 
     def test_send_in_test_stop_mode_is_refused_so_it_writes_no_log(self):
         self.assertTrue(MOD.test_stop_refuses(["send", "x"], {"GXB_TEST_NO_REAL_IO": "1"}))
+
+
+class LastTurnTest(unittest.TestCase):
+    def msg(self, role, reason=None, error=None, stamp=1_765_000_000_000):
+        message = {"role": role, "content": [{"type": "text", "text": "BODY MUST NOT APPEAR"}]}
+        if reason:
+            message["stopReason"] = reason
+        if error:
+            message["errorMessage"] = error
+        return {"type": "message", "timestamp": stamp, "message": message}
+
+    def test_good_last_turn_is_ended_well(self):
+        facts = MOD.last_turn_facts([self.msg("user"), self.msg("assistant", "stop")], "idle")
+        self.assertEqual((facts["state"], facts["failed_in_a_row"], facts["last_error"]), ("ended_well", 0, None))
+
+    def test_error_turns_count_in_a_row_and_keep_only_a_short_error(self):
+        records = [self.msg("assistant", "stop"), self.msg("user"),
+                   self.msg("assistant", "error", "400 messages.3: tool_use ids were found without tool_result " + "x" * 400),
+                   self.msg("user"), self.msg("assistant", "error", "400 same")]
+        facts = MOD.last_turn_facts(records, "idle")
+        self.assertEqual((facts["state"], facts["failed_in_a_row"], facts["last_error"]), ("failed", 2, "400 same"))
+        self.assertNotIn("BODY MUST NOT APPEAR", json.dumps(facts))
+        long_one = MOD.last_turn_facts(records[:3], "idle")
+        self.assertLessEqual(len(long_one["last_error"]), 200)
+
+    def test_working_tab_reports_running_and_the_turn_before(self):
+        facts = MOD.last_turn_facts([self.msg("assistant", "error", "stream read error")], "working")
+        self.assertEqual((facts["state"], facts["last_finished_turn"], facts["failed_in_a_row"]), ("running", "failed", 1))
+
+    def test_running_tab_skips_its_own_tool_call_entries_to_find_the_turn_before(self):
+        records = [self.msg("assistant", "error", "API 400"), self.msg("user"), self.msg("assistant", "toolUse"),
+                   self.msg("toolResult"), self.msg("assistant", "toolUse")]
+        facts = MOD.last_turn_facts(records, "working")
+        self.assertEqual((facts["state"], facts["last_finished_turn"], facts["failed_in_a_row"]), ("running", "failed", 1))
+        good = MOD.last_turn_facts([self.msg("assistant", "stop"), self.msg("assistant", "toolUse")], "working")
+        self.assertEqual(good["last_finished_turn"], "ended_well")
+
+    def test_tool_call_without_result_on_a_resting_tab_is_interrupted(self):
+        self.assertEqual(MOD.last_turn_facts([self.msg("assistant", "toolUse")], "idle")["state"], "interrupted")
+        self.assertEqual(MOD.last_turn_facts([self.msg("assistant", "toolUse")], "working")["state"], "running")
+        with_result = [self.msg("assistant", "toolUse"), self.msg("toolResult")]
+        self.assertEqual(MOD.last_turn_facts(with_result, "idle")["state"], "unknown")
+
+    def test_user_message_after_the_error_is_flagged_and_empty_is_unknown(self):
+        records = [self.msg("assistant", "error", "boom"), self.msg("user")]
+        self.assertTrue(MOD.last_turn_facts(records, "idle")["user_message_after"])
+        self.assertEqual(MOD.last_turn_facts([], "idle")["state"], "unknown")
+        self.assertEqual(MOD.last_turn_facts([], "working")["state"], "running")
+
+    def run_cmd(self, agent, records, pretty=False, tab_exists=True):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "s.jsonl")
+            with open(path, "w") as handle:
+                handle.write("cut-in-half-line\n" + "\n".join(json.dumps(r) for r in records) + "\n")
+            out = []
+            tab = (lambda t: {"label": "x"}) if tab_exists else MagicMock(side_effect=MOD.HerdrError("gone", "NOT_FOUND"))
+            with patch.object(MOD, "agents", return_value=[agent] if agent else []), \
+                 patch.object(MOD, "agent_session_path", return_value=path), \
+                 patch.object(MOD, "tab_info", tab), \
+                 patch.object(MOD, "emit_ok", side_effect=out.append), \
+                 patch.object(MOD.sys, "stdout", new=io.StringIO()) as stdout:
+                args = ["w1:t2"] + (["--pretty"] if pretty else [])
+                code = MOD.cmd_last_turn(args)
+            return out, stdout.getvalue(), code
+
+    def test_command_reads_the_session_of_a_named_tab(self):
+        agent = {"tab_id": "w1:t2", "name": "lane", "agent": "rpi", "agent_status": "idle"}
+        out, _, _ = self.run_cmd(agent, [self.msg("assistant", "error", "API 400")])
+        self.assertEqual((out[0]["state"], out[0]["last_error"], out[0]["session_found"]), ("failed", "API 400", True))
+
+    def test_pretty_gives_one_line(self):
+        agent = {"tab_id": "w1:t2", "name": "lane", "agent": "rpi", "agent_status": "working"}
+        _, text, code = self.run_cmd(agent, [self.msg("assistant", "error", "API 400")], pretty=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(text.count("\n"), 1)
+        self.assertIn("running (turn before: failed); 1 failed in a row; last error: API 400", text)
+
+    def test_tab_without_agent_says_no_agent_and_missing_tab_is_not_found(self):
+        out, _, _ = self.run_cmd(None, [])
+        self.assertEqual(out[0]["state"], "no_agent")
+        with self.assertRaises(MOD.HerdrError):
+            self.run_cmd(None, [], tab_exists=False)
+        with patch.object(MOD, "agents", return_value=[]):
+            with self.assertRaises(MOD.HerdrError):
+                MOD.cmd_last_turn(["no-such-name"])
+
+    def test_last_turn_is_a_read_command_in_test_stop_mode(self):
+        self.assertFalse(MOD.test_stop_refuses(["last-turn", "x"], {"GXB_TEST_NO_REAL_IO": "1"}))
 
 
 if __name__ == "__main__":

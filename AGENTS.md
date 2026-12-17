@@ -31,7 +31,10 @@ herdr-cli move w0:t37 --index 0            # 0 = leftmost tab in its workspace
 herdr-cli move-workspace hq --index 0      # 0 = first workspace
 
 herdr-cli status [--workspace acme] [--stale-hours 24] [--questions] [--pretty]
+herdr-cli last-turn w2W:t4D --pretty       # read only: did the lane's last turn end well, fail, or is it running?
 ```
+
+`last-turn TAB` reads the end of the tab's session file (stop reasons and a 200-character error only, never message text) and the herdr status. `state` is `running` (the tab is working; `last_finished_turn` says how the turn before ended), `ended_well`, `failed` (`failed_in_a_row`, `last_error`), `interrupted` (aborted, or a tool call with no result on a resting tab), `no_agent` (the tab has no process) or `unknown`. Run it before you wait on a lane: `send` says ok when the text reaches the tab, not when the tab answers. A lane with `failed` and `failed_in_a_row` 2 or more is in a broken conversation: tell its manager or Overseer; do not keep sending.
 
 **agy** = the way to use Google's top Gemini models, on Christian's Google AI Ultra subscription ($99 level, about 5x Pro quota). Consumer terms: prompts are kept, may train, human review. agy tabs do personal and GXB-internal work only: never client repos, client data, client calls or family health data. Never route the subscription through cliproxy. `agy models` lists models. Any kind herdr does not know is refused by herdr and the error comes back as JSON.
 

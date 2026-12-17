@@ -43,6 +43,7 @@ Usage:
   herdr-cli move <tab|name> --index N
   herdr-cli move-workspace <ID|label> --index N
   herdr-cli status [--workspace ID|label] [--stale-hours N] [--questions] [--pretty]
+  herdr-cli last-turn <tab|name> [--pretty]   (read only: did the lane's last turn end well, fail, or is it running)
   herdr-cli commit-check-counts [--days N]
 
 The unit is a tab in a workspace. For send, an agent name matches in the caller's
@@ -2314,6 +2315,122 @@ def session_facts(path):
     return facts
 
 
+LAST_TURN_TAIL_BYTES = 512 * 1024
+
+
+def _tail_records(path, max_bytes=LAST_TURN_TAIL_BYTES):
+    """Parsed jsonl records from the end of a session file (a cut first line is dropped)."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as handle:
+        start = max(0, size - max_bytes)
+        handle.seek(start)
+        data = handle.read()
+    lines = data.decode("utf-8", errors="replace").split("\n")
+    if start > 0:
+        lines = lines[1:]
+    records = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def last_turn_facts(records, status):
+    """What the end of a session says about the last turn. Reads stop reasons and the short error text only:
+    no message bodies. state: running (herdr says working; see last_finished_turn for the turn before),
+    ended_well (last assistant entry stopped or hit its length), failed (it ended in an error),
+    interrupted (aborted, or a tool call with no result while the tab is not working), unknown."""
+    assistants = [r for r in records if r.get("type") == "message" and (r.get("message") or {}).get("role") == "assistant"]
+    facts = {"last_finished_turn": "unknown", "failed_in_a_row": 0, "last_error": None, "last_turn_at": None,
+             "user_message_after": False}
+    if not assistants:
+        facts["state"] = "running" if status == "working" else "unknown"
+        return facts
+    last = assistants[-1]
+    if status == "working":
+        # a running turn writes tool-call entries: the finished turn is the newest entry with a final stop reason
+        settled = [r for r in assistants if (r["message"] or {}).get("stopReason") in ("stop", "length", "error", "aborted")]
+        last = settled[-1] if settled else last
+    message = last["message"]
+    reason = message.get("stopReason")
+    stamp = last.get("timestamp") or message.get("timestamp")
+    if isinstance(stamp, (int, float)):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp / 1000 if stamp > 10**11 else stamp))
+    facts["last_turn_at"] = stamp
+    in_a_row = 0
+    for entry in reversed([r for r in assistants if (r["message"] or {}).get("stopReason") != "toolUse"]):
+        if (entry["message"] or {}).get("stopReason") != "error":
+            break
+        in_a_row += 1
+    facts["failed_in_a_row"] = in_a_row
+    index = records.index(last)
+    facts["user_message_after"] = any(
+        r.get("type") == "message" and (r.get("message") or {}).get("role") == "user" for r in records[index + 1:])
+    if reason == "error":
+        finished = "failed"
+        facts["last_error"] = " ".join(str(message.get("errorMessage") or "").split())[:200] or None
+    elif reason in ("stop", "length"):
+        finished = "ended_well"
+    elif reason == "aborted":
+        finished = "interrupted"
+    elif reason == "toolUse":
+        later = records[index + 1:]
+        has_result = any((r.get("message") or {}).get("role") in ("toolResult", "tool") for r in later)
+        finished = "unknown" if has_result or status == "working" else "interrupted"
+    else:
+        finished = "unknown"
+    facts["last_finished_turn"] = finished
+    facts["state"] = "running" if status == "working" else finished
+    return facts
+
+
+def cmd_last_turn(args):
+    args, pretty = take_flag(args, "--pretty")
+    if not args:
+        raise HerdrError("last-turn needs a tab or name", "USAGE")
+    target = args[0]
+    agent = next((a for a in agents() if target in (a.get("tab_id"), a.get("name"), ALIASES.get(target))), None)
+    if agent is None:
+        if not TAB_ID.match(target):
+            raise HerdrError(f"no tab or agent named {target}", "NOT_FOUND")
+        try:
+            tab_info(target)  # raises when the tab itself is gone
+        except HerdrError:
+            raise HerdrError(f"no tab or agent named {target}", "NOT_FOUND")
+        row = {"tab": target, "state": "no_agent", "note": "the tab exists but no agent runs in it (no process)"}
+        if pretty:
+            sys.stdout.write(f"{target}: no agent runs in this tab\n")
+            return 0
+        return emit_ok(row)
+    status = agent.get("agent_status")
+    session = agent_session_path(agent)
+    row = {"tab_id": agent.get("tab_id"), "name": agent.get("name"), "kind": agent.get("agent"), "status": status,
+           "session_found": bool(session and os.path.exists(session))}
+    if row["session_found"]:
+        row.update(last_turn_facts(_tail_records(session), status))
+        row["session_idle_minutes"] = round((time.time() - os.path.getmtime(session)) / 60)
+    else:
+        row.update({"state": "running" if status == "working" else "unknown", "last_finished_turn": "unknown",
+                    "failed_in_a_row": 0, "last_error": None, "last_turn_at": None, "user_message_after": False})
+    if pretty:
+        line = f"{row['tab_id']} {row['name'] or ''}: {row['state']}"
+        if row["state"] == "running" and row["last_finished_turn"] != "unknown":
+            line += f" (turn before: {row['last_finished_turn']})"
+        if row["failed_in_a_row"]:
+            line += f"; {row['failed_in_a_row']} failed in a row"
+        if row["last_error"]:
+            line += f"; last error: {row['last_error']}"
+        sys.stdout.write(line + "\n")
+        return 0
+    return emit_ok(row)
+
+
 def cmd_status(args):
     args, workspace = take_flag(args, "--workspace", True)
     args, stale = take_flag(args, "--stale-hours", True)
@@ -2380,6 +2497,7 @@ COMMANDS = {
     "move": cmd_move,
     "move-workspace": cmd_move_workspace,
     "status": cmd_status,
+    "last-turn": cmd_last_turn,
     "commit-check-counts": cmd_commit_check_counts,
 }
 
@@ -2389,7 +2507,7 @@ COMMANDS = {
 # including any command added later, exits 3 before herdr is called.
 TEST_STOP_ENV = "GXB_TEST_NO_REAL_IO"
 # read and wait are not allowed: they return live pane text, which can hold client data or secrets (Security, Nov 10).
-TEST_STOP_READS = frozenset({"workspaces", "tabs", "list", "status"})
+TEST_STOP_READS = frozenset({"workspaces", "tabs", "list", "status", "last-turn"})
 
 
 def test_stop_refuses(argv, env=None):
