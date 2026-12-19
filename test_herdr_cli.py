@@ -158,6 +158,211 @@ class SpawnLoadTest(unittest.TestCase):
                 self.assertEqual(order, expected)
 
 
+class BriefCheckTest(unittest.TestCase):
+    """Tasks 12656: a brief path in a message must exist; a relative one is sent as an absolute one."""
+
+    AGENT_ENV = {"CLAUDECODE": "1"}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="brief-test-")
+        os.makedirs(os.path.join(self.tmp, "lanes"))
+        self.brief = os.path.join(self.tmp, "lanes", "a-b.md")
+        Path(self.brief).write_text("x\n")
+        env = patch.dict(MOD.os.environ, dict(self.AGENT_ENV, HOME=os.environ.get("HOME", "/")), clear=True)  # an agent caller
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_relative_path_becomes_absolute_in_every_form(self):
+        for form in ("Read BRIEF: {p}", "brief: {p}", "Brief {p}", "brief file {p}", "Read first: {p}", "Task file {p}",
+                     "the brief is {p}", "(brief {p})", "brief: `{p}`"):
+            out = MOD.check_briefs("Go. " + form.format(p="lanes/a-b.md") + " Then report.", cwd=self.tmp)
+            self.assertIn(self.brief, out, form)
+            self.assertEqual(out.count("a-b.md"), 1, form)
+            self.assertTrue(out.startswith("Go. ") and out.endswith(" Then report."), form)
+
+    def test_missing_file_is_refused_and_names_the_path(self):
+        with self.assertRaises(MOD.HerdrError) as ctx:
+            MOD.check_briefs("Read BRIEF: lanes/nope.md", cwd=self.tmp)
+        self.assertIn(os.path.join(self.tmp, "lanes", "nope.md"), str(ctx.exception))
+        self.assertIn("Nothing was sent", str(ctx.exception))
+        self.assertEqual(ctx.exception.code, "USAGE")
+
+    def test_absolute_and_tilde_paths_are_checked_but_kept(self):
+        self.assertEqual(MOD.check_briefs(f"brief: {self.brief}", cwd="/"), f"brief: {self.brief}")
+        with self.assertRaises(MOD.HerdrError):
+            MOD.check_briefs("brief: ~/definitely-not-here-12656/x.md", cwd=self.tmp)
+        with patch.dict(MOD.os.environ, {"HOME": self.tmp}):
+            self.assertEqual(MOD.check_briefs("brief: ~/lanes/a-b.md", cwd="/"), "brief: ~/lanes/a-b.md")
+
+    def test_text_without_a_brief_path_is_untouched(self):
+        for text in ("brief: Sales sweep is done", "see notes.md", "read lanes/a-b.md later", "brief https://x.test/y.md",
+                     "the brief was short", "hello"):
+            self.assertEqual(MOD.check_briefs(text, cwd=self.tmp), text, text)
+
+    def test_two_briefs_one_missing_names_only_the_missing_one(self):
+        with self.assertRaises(MOD.HerdrError) as ctx:
+            MOD.check_briefs("brief lanes/a-b.md and task file lanes/gone.md", cwd=self.tmp)
+        self.assertIn("gone.md", str(ctx.exception))
+        self.assertNotIn("a-b.md (looked", str(ctx.exception))
+
+    def test_read_prompt_inline_file_and_stdin(self):
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            _, text = MOD.read_prompt(["Read", "BRIEF:", "lanes/a-b.md"])
+            self.assertIn(self.brief, text)
+            msg = Path(self.tmp, "msg.txt")
+            msg.write_text("Brief: lanes/a-b.md\n")
+            self.assertIn(self.brief, MOD.read_prompt(["--file", str(msg)])[1])
+            msg.write_text("Brief: lanes/gone.md\n")
+            with self.assertRaises(MOD.HerdrError):
+                MOD.read_prompt(["--file", str(msg)])
+            with patch.object(MOD.sys, "stdin", io.StringIO("brief lanes/gone.md")), \
+                 patch.object(MOD.sys.stdin, "isatty", return_value=False, create=True):
+                with self.assertRaises(MOD.HerdrError):
+                    MOD.read_prompt([])
+            self.assertEqual(MOD.read_prompt(["--allow-missing-brief", "brief", "lanes/gone.md"])[1], "brief lanes/gone.md")
+        finally:
+            os.chdir(cwd)
+
+    def test_send_refuses_before_any_delivery(self):
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            with patch.object(MOD, "resolve_send_target", side_effect=AssertionError("must not look up a target")), \
+                 patch.object(MOD, "herdr", side_effect=AssertionError("must not call herdr")):
+                with self.assertRaises(MOD.HerdrError):
+                    MOD.cmd_send(["w0:t1", "Read BRIEF: lanes/gone.md"])
+        finally:
+            os.chdir(cwd)
+
+    def test_spawn_and_start_check_the_agent_arguments(self):
+        out = MOD.check_briefs_argv(["--model", "x", "Read BRIEF: " + self.brief])
+        self.assertEqual(out[2], "Read BRIEF: " + self.brief)
+        with self.assertRaises(MOD.HerdrError):
+            MOD.check_briefs_argv(["Read BRIEF: " + os.path.join(self.tmp, "gone.md")])
+        with patch.object(MOD, "herdr", side_effect=AssertionError("no tab before the check")):
+            with self.assertRaises(MOD.HerdrError):
+                MOD.cmd_spawn(["n", "--workspace", "w0", "--", "Read BRIEF: " + os.path.join(self.tmp, "gone.md")])
+
+
+class BriefRelayTest(unittest.TestCase):
+    """Tasks 12656: a script that relays other people's text (launchd, cron, a plain shell: no agent variable) is never
+    refused and its text is never rewritten. A missing brief gives one stderr warning."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="relay-test-")
+        Path(self.tmp, "real.md").write_text("x\n")
+        env = patch.dict(MOD.os.environ, {"HOME": self.tmp, "PATH": "/usr/bin:/bin"}, clear=True)  # a launchd-like environment
+        env.start()
+        self.addCleanup(env.stop)
+        self.cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, self.cwd)
+
+    def test_launchd_like_env_is_not_an_agent(self):
+        self.assertFalse(MOD.agent_caller())
+        for name in MOD.AGENT_ENV_VARS:
+            with patch.dict(MOD.os.environ, {name: "1"}):
+                self.assertTrue(MOD.agent_caller(), name)
+
+    def test_missing_brief_is_sent_unchanged_with_one_warning(self):
+        text = "Ann wrote: read the brief at plan.md and Read BRIEF: lanes/gone.md"
+        err = io.StringIO()
+        with patch.object(MOD.sys, "stderr", err):
+            self.assertEqual(MOD.check_briefs(text), text)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertIn("Sent unchanged", err.getvalue())
+
+    def test_an_existing_relative_brief_is_not_rewritten_either(self):
+        err = io.StringIO()
+        with patch.object(MOD.sys, "stderr", err):
+            self.assertEqual(MOD.check_briefs("brief: real.md"), "brief: real.md")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_router_call_shapes_stdin_file_and_args_are_never_refused(self):
+        text = "Ann: Read BRIEF: lanes/gone.md please\n"
+        msg = Path(self.tmp, "reply.txt")
+        msg.write_text(text)
+        with patch.object(MOD.sys, "stderr", io.StringIO()):
+            self.assertEqual(MOD.read_prompt(["--file", str(msg)]), ([], text))
+            with patch.object(MOD.sys, "stdin", io.StringIO(text)), \
+                 patch.object(MOD.sys.stdin, "isatty", return_value=False, create=True):
+                self.assertEqual(MOD.read_prompt([]), ([], text))
+            self.assertEqual(MOD.read_prompt(["Read", "BRIEF:", "lanes/gone.md"]), ([], "Read BRIEF: lanes/gone.md"))
+            self.assertEqual(MOD.check_briefs_argv(["--x", text]), ["--x", text])
+
+    def test_send_and_ask_get_past_the_check_to_the_target_lookup(self):
+        class Reached(Exception):
+            pass
+        for command in (MOD.cmd_send, MOD.cmd_ask):
+            with patch.object(MOD, "resolve_send_target", side_effect=Reached), \
+                 patch.object(MOD, "resolve_target", side_effect=Reached, create=True), \
+                 patch.object(MOD, "herdr", side_effect=Reached), patch.object(MOD.sys, "stderr", io.StringIO()):
+                with self.assertRaises(Reached, msg=command.__name__):
+                    command(["w0:t1", "--no-prefix", "Read BRIEF: lanes/gone.md"])
+
+    def test_an_agent_caller_is_still_refused(self):
+        with patch.dict(MOD.os.environ, {"RPI_TOOL_RESULT_HOOK": "x"}):
+            with self.assertRaises(MOD.HerdrError):
+                MOD.check_briefs("Read BRIEF: lanes/gone.md")
+
+
+class StaleCheckoutTest(unittest.TestCase):
+    """Tasks 12656: spawn --cwd warns (never refuses) when the default branch is behind origin. Local refs only."""
+
+    def git(self, folder, *args):
+        subprocess.run(["git", "-C", folder, *args], check=True, capture_output=True,
+                       env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"))
+
+    def make(self, behind):
+        root = tempfile.mkdtemp(prefix="stale-test-")
+        origin, clone = os.path.join(root, "origin"), os.path.join(root, "clone")
+        os.makedirs(origin)
+        self.git(origin, "init", "-q", "-b", "main")
+        self.git(origin, "commit", "-q", "--allow-empty", "-m", "one")
+        subprocess.run(["git", "clone", "-q", origin, clone], check=True, capture_output=True)
+        for n in range(behind):
+            self.git(origin, "commit", "-q", "--allow-empty", "-m", f"more {n}")
+        if behind:
+            self.git(clone, "fetch", "-q")  # the refs are local now; the warning itself never fetches
+        return clone
+
+    def test_counts_commits_behind(self):
+        self.assertEqual(MOD.stale_checkout_count(self.make(3)), ("main", 3))
+
+    def test_up_to_date_and_non_git_and_missing_are_quiet(self):
+        self.assertIsNone(MOD.stale_checkout_count(self.make(0)))
+        self.assertIsNone(MOD.stale_checkout_count(tempfile.mkdtemp()))
+        self.assertIsNone(MOD.stale_checkout_count("/no/such/folder-12656"))
+
+    def test_never_fetches(self):
+        clone = self.make(2)
+        seen = []
+        real = MOD.run_git
+        with patch.object(MOD, "run_git", lambda a, t, **k: seen.append(a[0]) or real(a, t, **k)):
+            MOD.stale_checkout_count(clone)
+        self.assertTrue(seen)
+        self.assertNotIn("fetch", seen)
+        self.assertNotIn("pull", seen)
+
+    def test_warning_is_one_line_on_stderr_and_never_raises(self):
+        err = io.StringIO()
+        with patch.object(MOD.sys, "stderr", err):
+            MOD.warn_stale_checkout(self.make(63))
+            MOD.warn_stale_checkout(self.make(0))
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("is 63 commits behind origin/main", lines[0])
+        with patch.object(MOD, "stale_checkout_count", side_effect=None, return_value=("main", 1)), patch.object(MOD.sys, "stderr", io.StringIO()) as e2:
+            MOD.warn_stale_checkout("x")
+        self.assertIn("1 commit behind", e2.getvalue())
+
+    def test_a_git_that_hangs_is_quiet(self):
+        with patch.object(MOD, "run_git", side_effect=subprocess.TimeoutExpired("git", 5)):
+            self.assertIsNone(MOD.stale_checkout_count(tempfile.mkdtemp()))
+
+
 class SenderPrefixTest(unittest.TestCase):
     def test_prefix_names_workspace_tab_and_label(self):
         env = {"HERDR_TAB_ID": "w0:tE", "HERDR_WORKSPACE_ID": "wH"}
@@ -311,7 +516,9 @@ class RpiSendTest(unittest.TestCase):
 
     def test_fresh_tab_text_left_in_the_box_gets_another_enter(self):
         # pc_156cdc8c, pc_22409c8b: the first Enter was lost; the text sat in the input box
-        text = "Read BRIEF /tmp/brief.md now"
+        brief = Path(tempfile.mkdtemp(prefix="brief-")) / "brief.md"  # Tasks 12656: a named brief must exist
+        brief.write_text("x\n")
+        text = f"Read BRIEF {brief} now"
         out, calls = self.run_send(["rpi-test", "--no-prefix", text], [self.RPI],
                                    screens=[self.screen(), self.screen(text), self.screen(text), self.screen()])
         enters = [c for c in calls if c[0] == ["pane", "send-keys", "w0:p2", "enter"]]

@@ -34,10 +34,10 @@ Usage:
   herdr-cli spawn <name> --workspace ID|label --tier s|a|b|c [--secrets] [--cwd PATH] [--label TEXT] [--index N] [-- AGENT_FLAGS...]
   herdr-cli start <name> --tab TAB_ID [--kind KIND] [--model M] [--replace] [--dry-run] [-- AGENT_FLAGS...]   (kind rpi: runs the guarded rpi launcher ~/.local/libexec/rpi-guard/rpi-guarded in the pane, then names it; kinds agy and grok: see below)
   herdr-cli start <name> --tab TAB_ID --tier s|a|b|c [--secrets] [--replace] [--dry-run] [-- AGENT_FLAGS...]   (aliases: smart=a, mid=b, dumb=c; picks provider, kind, model and effort by tier)
-  herdr-cli send <tab|name> [--no-prefix] [--allow-short] [--allow-shell] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
+  herdr-cli send <tab|name> [--no-prefix] [--allow-short] [--allow-shell] [--allow-missing-brief] [--file PATH] [--wait] [--timeout MS] [--until STATUS] [text...]
   herdr-cli read <tab|name> [--lines N] [--source SOURCE]
   herdr-cli wait <tab|name> [--until STATUS] [--timeout MS]
-  herdr-cli ask <tab|name> [--no-prefix] [--file PATH] [--timeout MS] [--until STATUS] [text...]
+  herdr-cli ask <tab|name> [--no-prefix] [--allow-missing-brief] [--file PATH] [--timeout MS] [--until STATUS] [text...]
   herdr-cli star <tab|name>... | unstar <tab|name>... | unstar --all [--workspace ID|label]
   herdr-cli rename <tab|name> <label>
   herdr-cli move <tab|name> --index N
@@ -49,6 +49,10 @@ Usage:
 The unit is a tab in a workspace. For send, an agent name matches in the caller's
 workspace first. If the name is still ambiguous, use one of the full tab IDs
 listed in the error. Shortened tab IDs are not accepted.
+A brief path in the text ("Read BRIEF: PATH", "brief: PATH", "Read first: PATH", "Task file PATH", a .md file) is checked against your cwd:
+a missing file refuses the send (--allow-missing-brief skips this), and a relative path is sent as an absolute one. The same check runs on
+the agent arguments after -- of spawn and start. spawn --cwd DIR also prints one warning line when DIR's default branch is behind
+origin (local refs, no fetch; warns only).
 Prompt text comes from --file, args, or stdin and is passed to herdr as one argv
 element, so leading # and -- are safe.
 Default --kind is pi. Other kinds: rpi (guarded launcher), agy and grok. Any other kind goes to herdr,
@@ -230,7 +234,68 @@ def public_tab(tab, pane=None, agent=None):
     }
 
 
+# A brief path in a message (Tasks 12656; papercuts pc_a608b418, pc_9b238df2, pc_8238cf7f, pc_e7cceb1b): a cue word, then a .md path.
+# Forms seen in lane messages: "Read BRIEF: PATH", "brief: PATH", "brief PATH", "brief file PATH", "Read first: PATH", "Task file PATH",
+# "brief is PATH", "(brief PATH)". "brief: Sales" (a title, no .md) is not a path and is left alone.
+BRIEF_RE = re.compile(r"(?i)(?P<cue>\b(?:brief(?:\s+file)?|read\s+first|task\s+file)\b\s*(?:is\b|at\b|in\b)?\s*[:=]?\s*[(\[\"'`]?)"
+                      r"(?P<path>(?:~|\.{1,2})?/?[\w@+.\-/]*[\w@+\-]\.md)(?![\w/])")
+
+
+# Variables the agent harnesses set (Claude Code, rpi). A script run by launchd, cron or a plain shell has none of them. Tasks
+# 12656: only a message an agent writes itself may be refused or rewritten; ~30 scripts relay other people's text (thread
+# replies, Tasks comments, client text) and that text must always arrive as written.
+AGENT_ENV_VARS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "RPI_TOOL_RESULT_HOOK", "RPI_CONTEXT_TRANSFORMS", "RPI_TOOL_RESULT_TRANSFORMS",
+                  "PI_CODING_AGENT", "PI_AGENT_SESSION")
+
+
+def agent_caller():
+    return any(os.environ.get(name) for name in AGENT_ENV_VARS)
+
+
+def check_briefs(text, cwd=None, enforce=None):
+    """Resolve every brief path in `text` against the sender's cwd. For an agent caller (`enforce`, default: agent_caller()): a
+    missing file raises USAGE (it names the path it looked for) and a relative path is replaced by its absolute path, so the
+    receiving lane (another cwd) finds the same file. For any other caller (a relay script): the text is returned UNCHANGED, and a
+    missing file only gives one warning line on stderr."""
+    if enforce is None:
+        enforce = agent_caller()
+    base = cwd or os.getcwd()
+    missing = []
+
+    def fix(match):
+        raw = match.group("path")
+        full = os.path.normpath(os.path.join(base, os.path.expanduser(raw)))
+        if not os.path.isfile(full):
+            missing.append((raw, full))
+            return match.group(0)
+        return match.group("cue") + (raw if raw.startswith("~") or os.path.isabs(raw) else full)
+
+    fixed = BRIEF_RE.sub(fix, text)
+    if missing and not enforce:
+        print("herdr-cli: warning: brief file not found: " + "; ".join(f"{raw} (looked for {full})" for raw, full in missing)
+              + ". Sent unchanged (not an agent caller).", file=sys.stderr)
+        return text
+    if not enforce:
+        return text
+    if missing:
+        lines = "; ".join(f"{raw} (looked for {full})" for raw, full in missing)
+        raise HerdrError(f"brief file not found: {lines}. Nothing was sent. Use an absolute path to a file that exists in the "
+                         f"lane's checkout, or pass --allow-missing-brief if the text only talks about a brief", "USAGE")
+    return fixed
+
+
+def check_briefs_argv(extra):
+    """The same check for the agent arguments after `--` of spawn and start (a first prompt can ride there)."""
+    return [check_briefs(item) if isinstance(item, str) and ".md" in item else item for item in extra or []]
+
+
 def read_prompt(args):
+    args, allow_missing = take_flag(args, "--allow-missing-brief")
+    args, text = read_prompt_raw(args)
+    return args, text if allow_missing else check_briefs(text)
+
+
+def read_prompt_raw(args):
     args, path = take_flag(args, "--file", True)
     if path:
         with open(path, encoding="utf-8") as handle:
@@ -1571,7 +1636,12 @@ def cmd_spawn(args):
     validate_tier_args(tier, kind, args)
     args, extra = split_extra(args)
     args, no_load_wait = take_flag(args, "--no-load-wait")
+    args, allow_missing = take_flag(args, "--allow-missing-brief")
+    if not allow_missing:
+        extra = check_briefs_argv(extra)
     name = parse_single_name(args, "spawn")
+    if cwd:
+        warn_stale_checkout(cwd)
     if not workspace:
         raise HerdrError("spawn needs --workspace", "USAGE")
     if index is not None:
@@ -1805,8 +1875,11 @@ def cmd_start(args):
     args, secrets = take_flag(args, "--secrets")
     args, replace = take_flag(args, "--replace")
     args, dry_run = take_flag(args, "--dry-run")
+    args, allow_missing = take_flag(args, "--allow-missing-brief")
     validate_tier_args(tier, kind, args)
     args, extra = split_extra(args)
+    if not allow_missing:
+        extra = check_briefs_argv(extra)
     name = parse_single_name(args, "start")
     if not tab_id:
         raise HerdrError("start needs --tab", "USAGE")
@@ -1961,6 +2034,36 @@ def commit_log_path():
     from pathlib import Path
     value = os.environ.get(COMMIT_LOG_ENV, "").strip()
     return Path(os.path.expanduser(value)) if value else Path.home() / ".local/state/herdr-cli/commit-check.log"
+
+
+def stale_checkout_count(cwd):
+    """(branch, behind) when the default branch of the git checkout at `cwd` is behind its upstream, else None. Local refs only:
+    no fetch, no network, so it cannot hang (Tasks 12656; pc_af131ecb was 63 commits behind). Any problem gives None."""
+    folder = os.path.expanduser(cwd)
+    try:
+        if not os.path.isdir(folder):
+            return None
+        rc, out = run_git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], 5, cwd=folder)
+        names = [out.strip().split("/", 1)[1]] if rc == 0 and "/" in out.strip() else ["main", "master"]
+        for branch in names:
+            if any(run_git(["rev-parse", "--verify", "--quiet", ref], 5, cwd=folder)[0] != 0
+                   for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")):
+                continue
+            rc, out = run_git(["rev-list", "--count", f"refs/heads/{branch}..refs/remotes/origin/{branch}"], 5, cwd=folder)
+            behind = int(out.strip()) if rc == 0 and out.strip().isdigit() else 0
+            return (branch, behind) if behind > 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def warn_stale_checkout(cwd):
+    """One line on stderr; warns only, never refuses."""
+    found = stale_checkout_count(cwd)
+    if found:
+        branch, behind = found
+        print(f"herdr-cli: warning: {cwd} is {behind} commit{'s' * (behind != 1)} behind origin/{branch} (local refs, no fetch). "
+              f"A lane here may start from old files: git -C {cwd} pull --ff-only first", file=sys.stderr)
 
 
 def run_git(args, timeout, cwd=None, input=None):
