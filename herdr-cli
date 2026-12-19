@@ -843,7 +843,7 @@ DISABLED_KINDS = {
 }
 # Providers paused by Christian: --tier never picks their rows and agent-usage-cli is not asked for them.
 # codex (Christian, Dec 14, 2026): he paused his OpenAI subscription in CLIProxy. Turn back on with the one command in
-# ~/projects/admin/plans/2026-12-14-codex-pause/README.md (ruby codex-auth.rb enable), then empty this dict.
+# the codex-pause plan notes (ruby codex-auth.rb enable), then empty this dict.
 DISABLED_PROVIDERS = {
     "codex": "Codex is PAUSED (Christian, Dec 14, 2026): his OpenAI subscription is turned off in CLIProxy. Use Claude through "
              "cliproxy (--tier mid or smart) or Fireworks. Ask Misc before turning it back on",
