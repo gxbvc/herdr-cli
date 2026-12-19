@@ -441,6 +441,181 @@ def agent_session_path(agent):
     return max(files, key=os.path.getmtime) if files else None
 
 
+# Tasks 17147 (Dec 18): Anthropic blocked Claude requests ("violate Anthropic's Terms of Service") in sessions that ran
+# for hours on a non-Anthropic model and then went on in the SAME session on Claude. start/spawn refuse to resume a
+# session that holds non-Anthropic replies when the model it will run on is Claude: write a handoff, start fresh.
+PI_SESSIONS = os.path.expanduser(os.environ.get("HERDR_CLI_PI_SESSIONS", "~/.pi/agent/sessions"))
+SESSION_KINDS = ("pi", "rpi")
+CONTINUE_FLAGS = ("--continue", "-c")
+RESUME_FLAGS = ("--resume", "-r")
+SESSION_VALUE_FLAGS = ("--session", "--fork")
+
+
+def model_family(model):
+    """claude, other or unknown. Same rule as session-model-scan: the part after the last /."""
+    m = str(model or "").strip().lower()
+    if not m:
+        return "unknown"
+    m = m.rsplit("/", 1)[-1]
+    return "claude" if m.startswith("claude") else "other"
+
+
+def flag_value(extra, flag):
+    """Last value of FLAG in the agent flags (`--flag V` or `--flag=V`), else None."""
+    value = None
+    for i, arg in enumerate(extra):
+        if arg == flag and i + 1 < len(extra):
+            value = extra[i + 1]
+        elif arg.startswith(flag + "="):
+            value = arg.split("=", 1)[1]
+    return value
+
+
+def resume_request(extra):
+    """(mode, value) when the agent flags reuse an old session: continue, resume, session or fork. Else None."""
+    for i, arg in enumerate(extra):
+        if arg in CONTINUE_FLAGS:
+            return "continue", None
+        if arg in RESUME_FLAGS:
+            return "resume", None
+        for flag in SESSION_VALUE_FLAGS:
+            if arg == flag and i + 1 < len(extra):
+                return flag[2:], extra[i + 1]
+            if arg.startswith(flag + "="):
+                return flag[2:], arg.split("=", 1)[1]
+    return None
+
+
+def cwd_folder_name(cwd):
+    """pi/rpi folder name for a cwd: /Users/x/proj -> --Users-x-proj--."""
+    real = os.path.realpath(os.path.expanduser(cwd))
+    return "--" + re.sub(r"[/\\:]", "-", re.sub(r"^[/\\]", "", real)) + "--"
+
+
+def _session_files(folder):
+    return [os.path.join(folder, f) for f in _listdir(folder)
+            if f.endswith(".jsonl") and not f.endswith(".progress.jsonl")]
+
+
+def session_folders(kind, name, cwd, extra):
+    """(folders for --continue, folders to search for a session id)."""
+    own = flag_value(extra, "--session-dir")
+    if own:
+        own = os.path.expanduser(own)
+        nested = [os.path.join(own, d) for d in _listdir(own) if d.startswith("--")]
+        here = [os.path.join(own, cwd_folder_name(cwd))] if cwd else []
+        return here + [own], [own] + nested
+    if kind == "rpi":
+        root = os.path.join(RPI_SESSIONS, name)
+        nested = [os.path.join(root, d) for d in _listdir(root) if d.startswith("--")]
+        here = [os.path.join(root, cwd_folder_name(cwd))] if cwd else []
+        return here + [root], [root] + nested
+    here = [os.path.join(PI_SESSIONS, cwd_folder_name(cwd))] if cwd else []
+    return here, [os.path.join(PI_SESSIONS, d) for d in _listdir(PI_SESSIONS)]
+
+
+def find_resumed_sessions(kind, name, cwd, extra, mode, value):
+    """Session files the agent would load. continue: the newest file in the first folder that has one.
+    session/fork: the path, else every file whose name holds the (partial) id. File names only, nothing read."""
+    continue_folders, search_folders = session_folders(kind, name, cwd, extra)
+    if mode == "continue":
+        for folder in continue_folders:
+            files = _session_files(folder)
+            if files:
+                return [max(files, key=os.path.getmtime)]
+        return []
+    path = os.path.expanduser(value or "")
+    if value and os.path.isfile(path):
+        return [path]
+    if not value or "/" in value:
+        return []
+    return sorted(f for folder in search_folders for f in _session_files(folder) if value in os.path.basename(f))
+
+
+def session_model_facts(path):
+    """Counts of assistant replies by model family and the model the session resumes on (last model_change or
+    assistant reply). Reads only type, role, provider and model fields; never message text."""
+    facts = {"claude": 0, "non_anthropic": 0, "last_family": None, "last_model": None}
+    with open(path, "rb") as handle:
+        for raw in handle:
+            if b'"model' not in raw:
+                continue
+            try:
+                record = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if record.get("type") == "model_change":
+                model = record.get("modelId") or record.get("model")
+            elif record.get("type") == "message":
+                message = record.get("message")
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                model = message.get("model")
+                fam = model_family(model)
+                if fam == "claude":
+                    facts["claude"] += 1
+                elif fam == "other":
+                    facts["non_anthropic"] += 1
+            else:
+                continue
+            if model_family(model) != "unknown":
+                facts["last_family"], facts["last_model"] = model_family(model), str(model)
+    return facts
+
+
+def fresh_start_command(name, tab_id, kind, model):
+    parts = [name, "--tab", tab_id or "TAB", "--kind", kind]
+    if model:
+        parts += ["--model", model]
+    return "herdr-cli start " + shlex.join(parts + ["--replace"])
+
+
+def check_session_model(name, kind, tab_id, cwd, extra):
+    """None when the start does not resume a session. Else a dict of facts; `refused` (code) and `message` are set
+    when a Claude model would continue a session that holds non-Anthropic replies."""
+    request = resume_request(extra) if kind in SESSION_KINDS else None
+    if not request:
+        return None
+    mode, value = request
+    explicit = flag_value(extra, "--model")
+    check = {"mode": mode, "model": explicit, "sessions": []}
+    if explicit and model_family(explicit) != "claude":
+        return check  # a non-Claude target may continue any session
+    fresh = fresh_start_command(name, tab_id, kind, explicit)
+    if mode == "resume":
+        check.update(refused="SESSION_NOT_CHECKED",
+                     message=f"start refused: --resume picks a session in a menu, so herdr-cli cannot check it for "
+                             f"non-Anthropic replies before Claude reads it (Tasks 17147). Pass --session PATH, or "
+                             f"write a handoff and start fresh: {fresh}")
+        return check
+    for path in find_resumed_sessions(kind, name, cwd, extra, mode, value):
+        try:
+            facts = session_model_facts(path)
+        except OSError as error:
+            facts = {"error": str(error)}
+        target = explicit or facts.get("last_model")
+        claude_target = model_family(target) == "claude" if target else True  # no model in the session: default
+        facts.update(path=path, claude_target=claude_target)
+        check["sessions"].append(facts)
+        if claude_target and (facts.get("non_anthropic") or 0) > 0 and "refused" not in check:
+            check.update(refused="NON_ANTHROPIC_SESSION",
+                         message=f"start refused: session {os.path.basename(path)} holds {facts['non_anthropic']} "
+                                 f"replies from non-Anthropic models and would go on on Claude ({target or 'default model'}). "
+                                 "Anthropic blocks that as duplicating model outputs (Tasks 17147). Write a handoff, "
+                                 f"then start fresh with no --continue/--session: {fresh} and tell the new session to "
+                                 "read the handoff")
+    return check
+
+
+def guard_session_model(name, kind, tab_id, cwd, extra):
+    check = check_session_model(name, kind, tab_id, cwd, extra)
+    if check and check.get("refused"):
+        raise HerdrError(check["message"], check["refused"])
+    return check
+
+
 def start_rpi_on_pane(name, pane_id, extra=None, wait_s=20):
     """herdr 0.9.1 cannot `agent start --kind rpi`. Run rpi in the pane; rpi reports its own lifecycle
     (idle/working/done) to herdr; once the pane shows agent rpi, name it so send-by-name, status and
@@ -1432,6 +1607,14 @@ def cmd_spawn(args):
     picked = None
     if tier:
         kind, extra, picked = pick_and_guard(name, tab_id, pane_cwd, None, tier, secrets, extra)
+    try:
+        session_check = guard_session_model(name, kind, tab_id, pane_cwd, extra)
+    except HerdrError:
+        try:
+            herdr(["tab", "close", tab_id], timeout=10)  # the tab was made for this agent: do not leave it empty
+        except HerdrError:
+            pass
+        raise
     replaced = stop_auto_started(tab_id, pane_id)
     start_on_pane(name, kind, pane_id, extra=extra)
     if index is not None and tab_id:
@@ -1446,6 +1629,8 @@ def cmd_spawn(args):
     }
     if picked:
         result.update(pick_fields(picked))
+    if session_check is not None:
+        result["session_check"] = session_check
     if replaced:
         result["replaced"] = replaced
     return emit_ok(result)
@@ -1631,6 +1816,9 @@ def cmd_start(args):
     result = {"tab_id": tab_id, "name": name, "kind": kind}
     if picked:
         result.update(pick_fields(picked))
+    session_check = check_session_model(name, kind, tab_id, pane.get("cwd"), extra)
+    if session_check is not None:
+        result["session_check"] = session_check
     if dry_run:
         # read only: report the pick and the pane; nothing is stopped, typed or started
         row = agent_row(pane_id)
@@ -1643,6 +1831,8 @@ def cmd_start(args):
             facts.update({"at_shell_prompt": None, "process_info_error": str(error)})
         result.update({"dry_run": True, "extra": extra, "pane": facts})
         return emit_ok(result)
+    if session_check and session_check.get("refused"):
+        raise HerdrError(session_check["message"], session_check["refused"])
     same_failed = False  # refuse_busy_pane lets through only a failed start of this same name
     if replace:
         replaced = stop_pane_agent(tab_id, pane_id)

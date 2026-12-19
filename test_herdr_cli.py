@@ -453,6 +453,149 @@ class RpiStartTest(unittest.TestCase):
         self.assertEqual((head, extra), (["lane3"], ["--model", "a/b"]))
 
 
+def reply(model, provider="p"):
+    return {"type": "message", "message": {"role": "assistant", "provider": provider, "model": model,
+                                            "content": [{"type": "text", "text": "secret words"}]}}
+
+
+class SessionModelGuardTest(unittest.TestCase):
+    """Tasks 17147: no Claude start that continues a session holding non-Anthropic replies."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.rpi, self.pi, self.cwd = root / "rpi", root / "pi", root / "proj"
+        for p in (self.rpi, self.pi, self.cwd):
+            p.mkdir()
+        self.patches = [patch.object(MOD, "RPI_SESSIONS", str(self.rpi)), patch.object(MOD, "PI_SESSIONS", str(self.pi))]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def session(self, base, name, records, mtime=None):
+        folder = base / MOD.cwd_folder_name(str(self.cwd))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        path.write_text("".join(json.dumps(r) + "\n" for r in [{"type": "session", "id": "x"}, *records]))
+        if mtime:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def start(self, argv, kind="rpi"):
+        started = []
+        with patch.object(MOD, "herdr", return_value={}), \
+             patch.object(MOD, "pane_for_tab", return_value={"pane_id": "w0:p9", "cwd": str(self.cwd)}), \
+             patch.object(MOD, "agent_row", return_value=None), \
+             patch.object(MOD, "require_shell_prompt"), \
+             patch.object(MOD, "pane_process_info", return_value={"shell_pid": 1, "foreground_process_group_id": 1}), \
+             patch.object(MOD, "start_on_pane", side_effect=lambda *a, **k: started.append((a, k))), \
+             patch.object(MOD, "emit_ok", side_effect=lambda data: data):
+            out = MOD.cmd_start(["lane", "--tab", "w0:t9", "--kind", kind, *argv])
+        return out, started
+
+    def assertRefused(self, argv, code="NON_ANTHROPIC_SESSION", kind="rpi"):
+        with self.assertRaises(MOD.HerdrError) as ctx:
+            self.start(argv, kind=kind)
+        self.assertEqual(ctx.exception.code, code)
+        return str(ctx.exception)
+
+    def test_family_rule_matches_session_model_scan(self):
+        self.assertEqual(MOD.model_family("cliproxy/claude-sonnet-5-5"), "claude")
+        self.assertEqual(MOD.model_family("claude-opus-5-5"), "claude")
+        self.assertEqual(MOD.model_family("fireworks/accounts/fireworks/models/glm-5p3"), "other")
+        self.assertEqual(MOD.model_family(""), "unknown")
+
+    def test_facts_read_model_fields_only(self):
+        path = self.session(self.rpi / "lane", "s.jsonl", [reply("glm-5p3"), reply("claude-sonnet-5-5"),
+                                                           {"type": "model_change", "provider": "f", "modelId": "kimi-k3"}])
+        facts = MOD.session_model_facts(str(path))
+        self.assertEqual(facts, {"claude": 1, "non_anthropic": 1, "last_family": "other", "last_model": "kimi-k3"})
+
+    def test_claude_only_session_continues_on_claude(self):
+        self.session(self.rpi / "lane", "s.jsonl", [reply("claude-sonnet-5-5")] * 3)
+        out, started = self.start(["--model", "cliproxy/claude-sonnet-5-5", "--", "--continue"])
+        self.assertEqual(len(started), 1)
+        self.assertNotIn("refused", out["session_check"])
+        self.assertEqual(out["session_check"]["sessions"][0]["claude"], 3)
+
+    def test_mixed_session_refused_on_claude_and_nothing_starts(self):
+        self.session(self.rpi / "lane", "old.jsonl", [reply("claude-x")], mtime=1000)
+        self.session(self.rpi / "lane", "new.jsonl", [reply("glm-5p3"), reply("claude-sonnet-5-5")], mtime=2000)
+        for flags in (["--continue"], ["-c"]):
+            message = self.assertRefused(["--model", "cliproxy/claude-sonnet-5-5", "--", *flags])
+            self.assertIn("new.jsonl", message)  # --continue loads the newest file
+            self.assertIn("herdr-cli start lane --tab w0:t9 --kind rpi --model cliproxy/claude-sonnet-5-5 --replace", message)
+            self.assertNotIn("secret words", message)
+
+    def test_session_path_and_fork_are_checked(self):
+        path = self.session(self.rpi / "lane", "s.jsonl", [reply("kimi-k3p1-pro")])
+        self.assertRefused(["--model", "claude-opus-5-5", "--", "--session", str(path)])
+        self.assertRefused(["--model", "claude-opus-5-5", "--", f"--fork={path}"])
+
+    def test_non_claude_target_may_continue(self):
+        self.session(self.rpi / "lane", "s.jsonl", [reply("glm-5p3"), reply("claude-x")])
+        out, started = self.start(["--model", "cliproxy-fireworks/glm-5p3", "--", "--continue"])
+        self.assertEqual(len(started), 1)
+        self.assertNotIn("refused", out["session_check"])
+
+    def test_no_model_flag_follows_the_session_model(self):
+        self.session(self.rpi / "lane", "s.jsonl", [reply("claude-x"), reply("glm-5p3")])
+        out, started = self.start(["--", "--continue"])  # resumes on glm: allowed
+        self.assertEqual(len(started), 1)
+        self.session(self.rpi / "lane", "s.jsonl", [reply("glm-5p3"), {"type": "model_change", "modelId": "claude-sonnet-5-5"}])
+        self.assertRefused(["--", "--continue"])  # resumes on Claude after a switch: refused
+
+    def test_fresh_start_is_not_checked(self):
+        self.session(self.rpi / "lane", "s.jsonl", [reply("glm-5p3")])
+        out, started = self.start(["--model", "claude-opus-5-5"])
+        self.assertEqual(len(started), 1)
+        self.assertNotIn("session_check", out)
+
+    def test_partial_id_lookup_for_pi(self):
+        self.session(self.pi, "2026-12-18T10-00-00_ab12cd34-0000.jsonl", [reply("glm-5p3")])
+        self.session(self.pi, "2026-12-18T11-00-00_ffff0000-0000.jsonl", [reply("claude-x")])
+        message = self.assertRefused(["--model", "claude-opus-5-5", "--", "--session", "ab12cd34"], kind="pi")
+        self.assertIn("ab12cd34", message)
+        out, started = self.start(["--model", "claude-opus-5-5", "--", "--session", "ffff0000"], kind="pi")
+        self.assertEqual(len(started), 1)
+
+    def test_resume_menu_on_claude_is_refused(self):
+        self.assertRefused(["--model", "claude-opus-5-5", "--", "--resume"], code="SESSION_NOT_CHECKED")
+        out, started = self.start(["--model", "fireworks/glm-5p3", "--", "-r"])
+        self.assertEqual(len(started), 1)
+
+    def test_dry_run_reports_the_refusal(self):
+        self.session(self.rpi / "lane", "s.jsonl", [reply("glm-5p3")])
+        out, started = self.start(["--dry-run", "--model", "claude-opus-5-5", "--", "--continue"])
+        self.assertEqual(started, [])
+        self.assertTrue(out["dry_run"])
+        self.assertEqual(out["session_check"]["refused"], "NON_ANTHROPIC_SESSION")
+
+    def test_spawn_refuses_and_closes_the_new_tab(self):
+        self.session(self.rpi / "lane", "s.jsonl", [reply("glm-5p3")])
+        calls = []
+
+        def fake(args, timeout=None):
+            calls.append(list(args))
+            if args[:2] == ["tab", "create"]:
+                return {"tab": {"tab_id": "w0:t5"}, "root_pane": {"pane_id": "w0:p5", "cwd": str(self.cwd)}}
+            return {}
+
+        with patch.object(MOD, "herdr", side_effect=fake), \
+             patch.object(MOD, "resolve_workspace", return_value={"workspace_id": "w0"}), \
+             patch.object(MOD, "start_on_pane") as start_on_pane:
+            with self.assertRaises(MOD.HerdrError) as ctx:
+                MOD.cmd_spawn(["lane", "--workspace", "w0", "--kind", "rpi", "--no-load-wait", "--model", "claude-opus-5-5",
+                               "--", "--continue"])
+        self.assertEqual(ctx.exception.code, "NON_ANTHROPIC_SESSION")
+        self.assertIn(["tab", "close", "w0:t5"], calls)
+        start_on_pane.assert_not_called()
+
+
 class AgyKindTest(unittest.TestCase):
     """agy is a herdr kind: herdr starts it, and --model and other agy flags pass through unchanged."""
 
