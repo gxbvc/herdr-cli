@@ -245,11 +245,11 @@ BRIEF_RE = re.compile(r"(?i)(?P<cue>\b(?:brief(?:\s+file)?|read\s+first|task\s+f
 # 12656: only a message an agent writes itself may be refused or rewritten; ~30 scripts relay other people's text (thread
 # replies, Tasks comments, client text) and that text must always arrive as written.
 AGENT_ENV_VARS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "RPI_TOOL_RESULT_HOOK", "RPI_CONTEXT_TRANSFORMS", "RPI_TOOL_RESULT_TRANSFORMS",
-                  "PI_CODING_AGENT", "PI_AGENT_SESSION")
+                  "PI_CODING_AGENT", "AI_AGENT", "PI_SESSION_ID")  # pi: every child gets PI_CODING_AGENT and AI_AGENT; its bash tool also PI_SESSION_ID
 
 
 def agent_caller():
-    return any(os.environ.get(name) for name in AGENT_ENV_VARS)
+    return any(name in os.environ for name in AGENT_ENV_VARS)  # set, whatever the value
 
 
 def check_briefs(text, cwd=None, enforce=None):

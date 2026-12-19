@@ -302,6 +302,13 @@ class BriefRelayTest(unittest.TestCase):
                 with self.assertRaises(Reached, msg=command.__name__):
                     command(["w0:t1", "--no-prefix", "Read BRIEF: lanes/gone.md"])
 
+    def test_each_pi_marker_alone_makes_an_agent_caller_whatever_its_value(self):
+        for name, value in (("PI_CODING_AGENT", "true"), ("AI_AGENT", "pi"), ("PI_SESSION_ID", "abc"), ("PI_CODING_AGENT", "")):
+            with patch.dict(MOD.os.environ, {name: value}):
+                self.assertTrue(MOD.agent_caller(), name)
+                with self.assertRaises(MOD.HerdrError, msg=name):
+                    MOD.check_briefs("Read BRIEF: lanes/gone.md")
+
     def test_an_agent_caller_is_still_refused(self):
         with patch.dict(MOD.os.environ, {"RPI_TOOL_RESULT_HOOK": "x"}):
             with self.assertRaises(MOD.HerdrError):
