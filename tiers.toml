@@ -64,21 +64,21 @@ kind = "rpi"
 client_ok = true
 secret_guard = true
 
-# Claude A / smart (AA 57.5): Opus 5.5 at xhigh thinking (high drops to 51.8; xhigh stays firmly A-tier without max TTFT).
+# Claude A / smart: Opus 5.6 since 2026-12-21 (scores here were measured on Opus 5.5, AA 57.5) at xhigh thinking (high drops to 51.8; xhigh stays firmly A-tier without max TTFT).
 [[row]]
 provider = "claude"
 tier = "a"
-model = "cliproxy/claude-opus-5-5"
+model = "cliproxy/claude-opus-5-6"
 effort = "xhigh"
 kind = "rpi"
 client_ok = true
 secret_guard = true
 
-# Claude B / mid (AA 49.9): Sonnet 5.5 at xhigh thinking (high drops to 41.5; xhigh is the B-tier sweet spot).
+# Claude B / mid: Sonnet 5.6 since 2026-12-21 (scores here were measured on Sonnet 5.5, AA 49.9) at xhigh thinking (high drops to 41.5; xhigh is the B-tier sweet spot).
 [[row]]
 provider = "claude"
 tier = "b"
-model = "cliproxy/claude-sonnet-5-5"
+model = "cliproxy/claude-sonnet-5-6"
 effort = "xhigh"
 kind = "rpi"
 client_ok = true

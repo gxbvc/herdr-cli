@@ -445,7 +445,7 @@ class TierStartTest(TierWorld):
         usage = usage_json(codex=70, grok=100, agy=(65, 65))
         usage["claude"] = collector_claude(76)
         out = self.start(["lane", "--tier", "b"], "wT:t1", usage=usage, started=started)
-        self.assertEqual(started, [("lane", "rpi", ["--model", "cliproxy/claude-sonnet-5-5", "--thinking", "xhigh"])])
+        self.assertEqual(started, [("lane", "rpi", ["--model", "cliproxy/claude-sonnet-5-6", "--thinking", "xhigh"])])
         self.assertIn("claude 76% left (week 76%)", out["why"])
         self.assertNotIn("claude no usage data", out["why"])
 
@@ -627,7 +627,7 @@ class TierFilterTest(TierWorld):
         self.assertIn("until 2026-12-03T21:00:00Z", " ".join(out["filters"]))
 
     def test_every_allowed_provider_cooling_is_refused_with_tier_cooldown(self):
-        accounts = [self.cool("codex", "gpt_6_2_sol"), self.cool("claude", "claude_sonnet_5_5")]
+        accounts = [self.cool("codex", "gpt_6_2_sol"), self.cool("claude", "claude_sonnet_5_6")]
         # fireworks and agy have no credential list, so a secret lane (rpi only) keeps fireworks: not refused
         out = self.with_cooldowns(accounts, ["lane", "--tier", "b", "--secrets"])
         self.assertEqual(out["provider"], "fireworks")
