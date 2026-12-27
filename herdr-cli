@@ -999,7 +999,7 @@ def check_agy_cwd(cwd, kind="agy"):
 
 
 def client_workspace_reason(tab_id=None, kind="agy"):
-    """Why this start counts as client work by WORKSPACE (TriGate's tier pick, Nov 24: the folder alone missed it), or None.
+    """Why this start counts as client work by WORKSPACE (Acme's tier pick, Nov 24: the folder alone missed it), or None.
     Client = the target tab's workspace, or the calling tab's workspace ($HERDR_WORKSPACE_ID), belongs to a client manager.
     Fails closed: a target tab whose workspace cannot be read counts as client work. A caller outside herdr is skipped."""
     scope = client_scope(kind)

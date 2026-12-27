@@ -578,7 +578,7 @@ class TierFilterTest(TierWorld):
         self.assertEqual(started, ["rpi"])
 
     def test_client_workspace_counts_even_outside_a_client_folder(self):
-        # TriGate, Nov 24: --tier dumb in the client workspace picked grok because the folder was not a client folder
+        # Acme, Nov 24: --tier dumb in the client workspace picked grok because the folder was not a client folder
         out = self.start(["lane", "--tier", "dumb"], "wA:t2", cwd=self.tools)
         self.assertIn(out["provider"], ("claude", "codex", "fireworks"))
         self.assertIn("client workspace acme", out["filters"][0])
