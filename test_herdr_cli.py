@@ -23,6 +23,20 @@ AGENT_RUNNING = {"pane_id": "p", "shell_pid": 100, "foreground_process_group_id"
                  "foreground_processes": [{"pid": 200, "name": "agent"}, {"pid": 100, "name": "zsh"}]}
 
 
+class DefaultHerdrTest(unittest.TestCase):
+    def test_a_short_path_falls_back_to_the_home_install(self):
+        with tempfile.TemporaryDirectory() as home:
+            own = Path(home) / ".local/bin/herdr"
+            with patch.object(MOD.shutil, "which", return_value=None):
+                self.assertEqual(MOD.default_herdr(home), "herdr")
+                own.parent.mkdir(parents=True)
+                own.write_text("#!/bin/sh\n")
+                own.chmod(0o755)
+                self.assertEqual(MOD.default_herdr(home), str(own))
+            with patch.object(MOD.shutil, "which", return_value="/x/herdr"):
+                self.assertEqual(MOD.default_herdr(home), "herdr")
+
+
 class PromptArgvTest(unittest.TestCase):
     def test_heading_and_double_dash_stay_one_text_argv(self):
         argv = MOD.prompt_argv("w0:t1", "# Title\n--wait is content")
@@ -554,11 +568,13 @@ class RpiSendTest(unittest.TestCase):
     def test_text_that_never_leaves_the_box_reports_submitted_false(self):
         text = "stuck message here"
         err = io.StringIO()
+        out = None
         with patch.object(MOD.sys, "stderr", err):
-            out, calls = self.run_send(["rpi-test", "--no-prefix", text], [self.RPI], screens=[self.screen(text)])
-        self.assertFalse(out["submitted"])
-        self.assertEqual(out["enter_retries"], MOD.RPI_ENTER_TRIES)
-        self.assertIn("still in the input box", err.getvalue())
+            with self.assertRaises(MOD.HerdrError) as caught:
+                out, _ = self.run_send(["rpi-test", "--no-prefix", text], [self.RPI], screens=[self.screen(text)])
+        self.assertEqual(caught.exception.code, "NOT_SUBMITTED")
+        self.assertIsNone(out)
+        self.assertEqual(err.getvalue().count("still in the input box"), 1)
 
     def test_long_text_shown_as_a_paste_marker_counts_as_unsent(self):
         out, _ = self.run_send(["rpi-test", "--no-prefix", "x" * 500], [self.RPI],
@@ -586,6 +602,52 @@ class RpiSendTest(unittest.TestCase):
     def test_rpi_wait_is_refused(self):
         with self.assertRaises(MOD.HerdrError):
             self.run_send(["rpi-test", "--no-prefix", "--wait", "hi"], [self.RPI])
+
+    def editor_send(self, infos):
+        """Send with `process-info` answering from `infos` in order (the last one repeats); returns (error, keys typed)."""
+        calls = []
+
+        def fake(args, timeout=None):
+            calls.append(list(args))
+            if args[:2] == ["agent", "list"]:
+                return {"agents": [self.RPI]}
+            if args[:2] == ["agent", "read"]:
+                return {"raw": self.screen()}
+            if args[:2] == ["pane", "process-info"]:
+                return {"process_info": infos.pop(0) if len(infos) > 1 else infos[0]}
+            return {}
+
+        error = None
+        with patch.object(MOD, "herdr", side_effect=fake), patch.object(MOD.time, "sleep", return_value=None), \
+             patch.object(MOD, "journal_send", return_value=None), patch.object(MOD, "emit_ok", side_effect=lambda d: d):
+            try:
+                MOD.cmd_send(["rpi-test", "--no-prefix", "hello there"])
+            except MOD.HerdrError as e:
+                error = e
+        return error, [c for c in calls if c[:2] in (["pane", "send-text"], ["pane", "send-keys"])]
+
+    @staticmethod
+    def with_editor():
+        # as herdr listed the frozen tab: macOS nano shows as name `pico`, argv0 `nano`
+        extra = {"pid": 28111, "name": "pico", "argv0": "nano", "argv": ["nano", "/tmp/rpi-draft-x.md"]}
+        return dict(AGENT_RUNNING, foreground_processes=list(AGENT_RUNNING.get("foreground_processes") or []) + [extra])
+
+    def test_an_editor_in_front_refuses_before_anything_is_typed(self):
+        error, typed = self.editor_send([self.with_editor()])
+        self.assertEqual(error.code, "EDITOR_OPEN")
+        self.assertIn("nano 28111", str(error))
+        self.assertEqual(typed, [])
+
+    def test_an_editor_that_opens_during_the_send_is_not_ok(self):
+        # calls: shell guard, editor check before, editor check after
+        error, typed = self.editor_send([AGENT_RUNNING, AGENT_RUNNING, self.with_editor()])
+        self.assertEqual(error.code, "EDITOR_OPEN")
+        self.assertEqual(len(typed), 2)
+
+    def test_no_editor_sends_as_before(self):
+        error, typed = self.editor_send([AGENT_RUNNING])
+        self.assertIsNone(error)
+        self.assertEqual(len(typed), 2)
 
     def test_send_text_failure_never_presses_enter(self):
         calls = []

@@ -8,13 +8,21 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
 
-HERDR = os.environ.get("HERDR", "herdr")
+
+def default_herdr(home=os.path.expanduser("~")):
+    """herdr on PATH, else ~/.local/bin/herdr: a launchd or cron job has a short PATH."""
+    own = os.path.join(home, ".local", "bin", "herdr")
+    return "herdr" if shutil.which("herdr") or not os.access(own, os.X_OK) else own
+
+
+HERDR = os.environ.get("HERDR") or default_herdr()
 BUSY = ("agent_pane_busy", "agent_not_ready")
 TAB_ID = re.compile(r"^w[0-9A-Za-z]+:t\S+$")
 STAR = "\u2b50"
@@ -426,6 +434,26 @@ def still_in_box(box, text):
     if not box:
         return False
     return text_probe(text) in re.sub(r"\s+", "", box) or "[paste" in box.lower()
+
+
+# An editor in front of an agent pane reads the same keyboard as the agent: rpi's Ctrl+G opens $EDITOR without
+# stopping its own key reader (Dec 27: a tab sat 8 hours with nano behind it; letters were split between the two, so
+# the box check below saw no full copy of the text and the send said ok). macOS nano is listed by herdr as `pico`.
+EDITOR_NAMES = ("nano", "pico", "vi", "vim", "nvim", "view", "emacs", "hx", "helix", "micro", "kak", "joe")
+
+
+def editor_in_front(pane_id):
+    """'nano 123' for an editor in the pane's foreground group, else None (also when herdr cannot say)."""
+    try:
+        info = pane_process_info(pane_id)
+    except HerdrError:
+        return None
+    for proc in info.get("foreground_processes") or []:
+        argv = proc.get("argv") or []
+        for name in (proc.get("name"), proc.get("argv0"), argv[0] if argv else None):
+            if isinstance(name, str) and os.path.basename(name) in EDITOR_NAMES:
+                return f"{os.path.basename(str(proc.get('argv0') or name))} {proc.get('pid')}"
+    return None
 
 
 def pane_send(pane_id, text, rpi=False):
@@ -2436,8 +2464,21 @@ def cmd_send(args):
     if kind in PANE_SEND_KINDS:
         if wait or until:
             raise HerdrError(f"--wait/--until are not supported for kind {kind}", "USAGE")
+        editor = editor_in_front(pane_id)
+        if editor:
+            raise HerdrError(f"an editor ({editor}) is open in front of {target!r} and would take the keys. Nothing was "
+                             "typed. Close the editor in that tab, then send again", "EDITOR_OPEN")
         payload = pane_send(pane_id, text, rpi=kind == "rpi")
         payload["kind"] = kind
+        editor = editor_in_front(pane_id)
+        if editor:
+            raise HerdrError(f"an editor ({editor}) opened in front of {target!r} during the send: the text was typed "
+                             "but not surely received. Close the editor, then look at the tab before sending again",
+                             "EDITOR_OPEN")
+        if payload.get("submitted") is False:
+            raise HerdrError(f"the text is still in the input box of {target!r} after {payload['enter_retries']} extra "
+                             "Enters: not delivered. Do not send it again before you have looked at the tab",
+                             "NOT_SUBMITTED")
     else:
         payload = herdr(prompt_argv(pane_id, text, wait=bool(wait), timeout=timeout, until=until or None))
     commit_check(checked_text)  # after delivery; log only; never raises
