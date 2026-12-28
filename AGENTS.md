@@ -25,12 +25,12 @@ herdr-cli wait w0:t37
 
 herdr-cli star w0:t37 [more...]            # adds the star emoji prefix to the label
 herdr-cli unstar w0:t37                    # removes it
-herdr-cli unstar --all [--workspace acme]
+herdr-cli unstar --all [--workspace WORKSPACE]
 herdr-cli rename w0:t37 "New label"        # keeps nothing; pass the star yourself if wanted
 herdr-cli move w0:t37 --index 0            # 0 = leftmost tab in its workspace
 herdr-cli move-workspace hq --index 0      # 0 = first workspace
 
-herdr-cli status [--workspace acme] [--stale-hours 24] [--questions] [--pretty]
+herdr-cli status [--workspace WORKSPACE] [--stale-hours 24] [--questions] [--pretty]
 herdr-cli last-turn w0:t37 --pretty       # read only: did the lane's last turn end well, fail, or is it running?
 ```
 
