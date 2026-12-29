@@ -2170,5 +2170,22 @@ class LastTurnTest(unittest.TestCase):
         self.assertFalse(MOD.test_stop_refuses(["last-turn", "x"], {"GXB_TEST_NO_REAL_IO": "1"}))
 
 
+class ClaudeCodeSecrets(unittest.TestCase):
+    """Dec 29, 2026: a Claude Code tab does not blank secrets in results."""
+
+    def test_secrets_refused_and_plain_start_warns(self):
+        import contextlib
+        import io
+        with self.assertRaises(MOD.HerdrError) as caught:
+            MOD.refuse_no_guard_kind("claude", "lane", None, True)
+        self.assertIn("does not blank", str(caught.exception))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            MOD.refuse_no_guard_kind("claude", "lane", None, False)
+        self.assertIn("Tell Security", err.getvalue())
+        for kind in ("pi", "rpi"):
+            MOD.refuse_no_guard_kind(kind, "lane", None, True)
+
+
 if __name__ == "__main__":
     unittest.main()

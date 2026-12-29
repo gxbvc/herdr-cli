@@ -76,6 +76,7 @@ manager's workspace. Clients are the managers marked client: true (or private: t
 grok = the Grok CLI (herdr starts it natively). Same client block as agy (start/spawn refuse in a client project, send/ask to a grok
 tab refuse from a client manager's workspace), and never a secret lane: it has no secret guard, so start/spawn refuse it with
 --secrets, on a manager or HQ role tab, and in the HQ workspace.
+claude = Claude Code: its results are not blanked, so start/spawn refuse it with --secrets.
 --tier: tiers.toml (next to this script) has one row per provider and tier. start reads `agent-usage-cli`, and takes the allowed
 provider with the most quota left in its tightest window (5-hour, weekly), at least floor_pct left; ties go by the fixed order in
 the table; providers with no number (Fireworks, pay per token) sit after those with a number. It prints the pick and the numbers
@@ -1702,6 +1703,8 @@ def pick_and_guard(name, tab_id, cwd, kind, tier, secrets, extra):
         if ws_why:
             raise HerdrError(f"{kind} refused: {ws_why}. {KIND_REASON[kind]}", block_code(kind))
         refuse_no_guard_kind(kind, name, tab_id, bool(secrets))
+    elif kind == "claude":
+        refuse_no_guard_kind(kind, name, tab_id, bool(secrets))
     return kind, extra, picked
 
 
@@ -1779,6 +1782,8 @@ def cmd_spawn(args):
             else:
                 check_agy_workspace(workspace_row, kind)
             refuse_no_guard_kind(kind, name, None, bool(secrets), workspace_label=workspace_row.get("label"))
+        elif kind == "claude" and secrets:  # before a tab is made
+            refuse_no_guard_kind(kind, name, None, True)
     if not no_load_wait:
         wait_for_spawn_load()
     created = herdr(tab_create_argv(workspace_id, cwd=cwd, label=label or name))
@@ -1827,11 +1832,17 @@ def cmd_spawn(args):
 
 
 def refuse_no_guard_kind(kind, name, tab_id, secrets, workspace_label=None):
-    """grok never runs a secret lane (no secret guard, Security). agy refuses an explicit --secrets."""
+    """grok never runs a secret lane (no secret guard, Security). agy and claude refuse an explicit --secrets."""
     if kind in DISABLED_KINDS:
         raise HerdrError(f"{kind} refused: {DISABLED_KINDS[kind]}", "KIND_DISABLED")
     if kind == "agy" and secrets:
         raise HerdrError("agy refused: --secrets was passed, and agy has no secret guard", block_code(kind))
+    if kind == "claude":  # Overseer and Security, Dec 29, 2026: its hook refuses commands, but it cannot blank a value in a result
+        if secrets:
+            raise HerdrError("claude refused: --secrets was passed, and a Claude Code tab does not blank secrets in results. "
+                             "Use a pi or rpi kind", block_code(kind))
+        print("herdr-cli: a Claude Code tab does not blank secrets in results: no work with keys or server settings there. "
+              "Tell Security (w2Z:t1) that one is open.", file=sys.stderr)
     if kind == "grok":
         reason = secret_lane_reason(name, tab_id, secrets, workspace_label=workspace_label,
                                     extra_names=load_tiers()["secret_names"])
