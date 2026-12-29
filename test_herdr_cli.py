@@ -384,6 +384,41 @@ class StaleCheckoutTest(unittest.TestCase):
             self.assertIsNone(MOD.stale_checkout_count(tempfile.mkdtemp()))
 
 
+class RealPlaceTest(unittest.TestCase):
+    """A moved tab keeps its old ids in the environment; the tool must use herdr's (Dec 28, 2026)."""
+
+    OLD = {"HERDR_PANE_ID": "w0:p9", "HERDR_TAB_ID": "w0:t9", "HERDR_WORKSPACE_ID": "w0"}
+    NOW = {"pane_id": "w5:p1", "tab_id": "w5:t1", "workspace_id": "w5"}
+
+    def place(self, env=None, pane=None, shell=None, error=None):
+        def fake(args, timeout=None):
+            if error:
+                raise MOD.HerdrError("gone", "HERDR")
+            return {"pane": self.NOW if pane is None else pane} if args[:2] == ["pane", "get"] else \
+                   {"process_info": {"shell_pid": os.getppid() if shell is None else shell}}
+        with patch.dict(MOD.os.environ, self.OLD if env is None else env, clear=True), patch.object(MOD, "herdr", side_effect=fake):
+            MOD.use_real_place()
+            return MOD.os.environ.get("HERDR_PANE_ID"), MOD.os.environ.get("HERDR_TAB_ID"), MOD.os.environ.get("HERDR_WORKSPACE_ID")
+
+    def test_a_moved_tab_gets_its_real_ids(self):
+        self.assertEqual(self.place(), ("w5:p1", "w5:t1", "w5"))
+
+    def test_nothing_changes_without_proof(self):
+        old = ("w0:p9", "w0:t9", "w0")
+        self.assertEqual(self.place(shell=999999), old)      # that pane's shell is no parent of this process
+        self.assertEqual(self.place(error=True), old)
+        self.assertEqual(self.place(pane={}), old)
+        self.assertEqual(self.place(env=dict(self.OLD, TMUX="x")), old)
+        self.assertEqual(self.place(env={}), (None, None, None))
+
+    def test_send_looks_first_and_list_does_not(self):
+        for command, times in (("send", 1), ("ask", 1), ("spawn", 1), ("start", 1), ("list", 0)):
+            with patch.object(MOD, "use_real_place") as look, patch.dict(MOD.COMMANDS, {command: lambda args: 0}), \
+                 patch.object(MOD, "test_stop_refuses", return_value=False):
+                self.assertEqual(MOD.main([command, "x"]), 0)
+            self.assertEqual(look.call_count, times)
+
+
 class SenderPrefixTest(unittest.TestCase):
     def test_prefix_names_workspace_tab_and_label(self):
         env = {"HERDR_TAB_ID": "w0:tE", "HERDR_WORKSPACE_ID": "wH"}
@@ -1247,12 +1282,19 @@ class AgyBlockTest(unittest.TestCase):
             program.chmod(0o755)
             (conf / "secret-check").write_text(f"{program}\n")
 
+    def setup_real(self, tab):
+        """What herdr proves about the sender's own pane."""
+        patcher = patch.object(MOD, "real_pane", return_value=tab and {"tab_id": tab})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def sent_as(self, tab, target="gem", **kw):
         calls = []
         self.send_as(tab.split(":")[0], tab=tab, target=target, calls=calls, **kw)
         return len([c for c in calls if c[:3] == ["agent", "prompt", self.AGY["pane_id"]]])
 
     def test_an_open_pair_may_send_and_ask(self):
+        self.setup_real("wA:t1")
         self.open_pair("# a comment", "wA:t1 w0:t3   # opened by the owner")
         for target in ("gem", "w0:t3", "w0:p3"):
             self.assertEqual(self.sent_as("wA:t1", target=target), 1)
@@ -1264,11 +1306,18 @@ class AgyBlockTest(unittest.TestCase):
         self.open_pair("wA:t1 w0:t3", "wA w0:t3", "wF:t9 w0:t4")
         for tab in ("wA:t2", "wA:t11", "wF:t1", "wF:t9"):
             self.assertRefused(self.send_as, tab.split(":")[0], tab=tab)
-        self.assertRefused(self.send_as, "wF", tab="wA:t1")   # a tab id of another workspace proves nothing
+        self.setup_real("wA:t1")
         other = dict(self.AGY, name="gem2", tab_id="w0:t5", pane_id="w0:p5")
         self.assertRefused(self.send_as, "wA", tab="wA:t1", target="gem2", agents=[self.AGY, other])
 
+    def test_an_open_pair_needs_the_real_tab(self):
+        self.open_pair("wA:t1 w0:t3")
+        for real in (None, "wA:t2", "wF:t1"):   # the environment says wA:t1, herdr does not
+            self.setup_real(real)
+            self.assertRefused(self.send_as, "wA", tab="wA:t1")
+
     def test_an_open_pair_sends_no_known_secret(self):
+        self.setup_real("wA:t1")
         for check, word in (("sed s/hello/MARK/", "known secret value"), ("exit 5", "exit 5"), (None, "no secret check")):
             with self.subTest(check=check):
                 conf = self.tmp / ".config" / "herdr-cli" / "secret-check"
@@ -1386,6 +1435,7 @@ class AtFileTest(unittest.TestCase):
             path.write_text("secret body\n")
             with patch.object(MOD, "herdr") as herdr, \
                  patch.object(MOD, "journal_send") as journal, \
+                 patch.object(MOD, "use_real_place"), \
                  patch.object(MOD.sys, "stdout", new_callable=io.StringIO) as out:
                 code = MOD.main(["send", "w0:t1", "--no-prefix", f"@{path}"])
             self.assertEqual(code, 1)

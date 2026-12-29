@@ -1073,6 +1073,45 @@ def find_agent(target):
     return None
 
 
+def parent_pids():
+    """This process and all its parents, by PID."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
+    parent = {int(a): int(b) for a, b in (line.split() for line in out.splitlines() if len(line.split()) == 2)}
+    pid, chain = os.getpid(), []
+    while pid > 1 and pid not in chain:
+        chain.append(pid)
+        pid = parent.get(pid, 0)
+    return chain
+
+
+def real_pane():
+    """herdr's own row of the pane this process runs in, or None when that is not proven. HERDR_PANE_ID can be old: a tab
+    that moved to another workspace keeps the ids it started with (Dec 28, 2026: a moved tab signed as 'hq'). herdr
+    knows where the old id is now; the pane's shell must be a parent of this process. tmux: never proven."""
+    pane_id = os.environ.get("HERDR_PANE_ID", "")
+    if not pane_id or os.environ.get("TMUX"):
+        return None
+    try:
+        pane = herdr(["pane", "get", pane_id], timeout=10).get("pane") or {}
+        if pane.get("pane_id") and pane.get("tab_id") and pane.get("workspace_id") \
+                and pane_process_info(pane["pane_id"])["shell_pid"] in parent_pids():
+            return pane
+    except (HerdrError, OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def use_real_place():
+    """Before a command that names or judges its sender: replace moved ids in the environment by the real ones."""
+    pane = real_pane()
+    if pane:
+        for name, key in (("HERDR_PANE_ID", "pane_id"), ("HERDR_TAB_ID", "tab_id"), ("HERDR_WORKSPACE_ID", "workspace_id")):
+            os.environ[name] = pane[key]
+
+
+PLACE_COMMANDS = ("send", "ask", "start", "spawn")
+
+
 def config_text(name):
     """The text of ~/.config/herdr-cli/NAME, or None."""
     try:
@@ -1107,7 +1146,7 @@ def check_no_secret(text, kind):
 
 def guard_agy_send(agent, text=""):
     """Refuse a send or ask to an agy or grok tab from a tab that belongs to a client manager, unless the owner opened exactly
-    this pair (open_agy_pair); then the text must pass the secret check. Senders outside herdr (no HERDR_TAB_ID or
+    this pair (open_agy_pair) and herdr proves the sender's tab (real_pane); then the text must pass the secret check. Senders outside herdr (no HERDR_TAB_ID or
     HERDR_WORKSPACE_ID) and every other target are untouched."""
     if not agent or agent.get("agent") not in AGY_KINDS:
         return
@@ -1126,7 +1165,7 @@ def guard_agy_send(agent, text=""):
                          block_code(kind))
     mapped = ALIASES.get(str(label).strip().lower(), str(label).strip().lower())
     if mapped in {ALIASES.get(name, name) for name in scope["workspaces"]}:
-        if tab_id.split(":", 1)[0] == workspace_id and open_agy_pair(tab_id, agent.get("tab_id")):
+        if open_agy_pair(tab_id, agent.get("tab_id")) and (real_pane() or {}).get("tab_id") == tab_id:
             return check_no_secret(text, kind)
         raise HerdrError(f"{kind} refused: a tab of client workspace {label} must not send to a tab running {kind}. {KIND_REASON[kind]}",
                          block_code(kind))
@@ -2905,6 +2944,8 @@ def main(argv=None):
     if handler is None:
         return emit_err(f"unknown command: {argv[0]}", "USAGE")
     try:
+        if argv[0] in PLACE_COMMANDS:
+            use_real_place()
         return handler(argv[1:])
     except HerdrError as error:
         return emit_err(str(error), error.code)
