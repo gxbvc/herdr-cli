@@ -92,5 +92,6 @@ Plain code, no LLM. For each agent tab it reads herdr and the pi session file:
 - `move` and `move-workspace` call the socket API directly (`tab.move`, `workspace.move`), since the herdr CLI has no move command.
 - Prompt text is one argv, so leading `#` and `--` are safe. Prefer `--file` or stdin.
 - `start` retries `agent_pane_busy` until the new tab's shell is up.
+- Start settings per agent name: `~/.config/herdr-cli/start-env.json` (local, never in this repo), `{"NAME": {"VARIABLE": "~/path"}}`. rpi of a listed name starts with those variables; a file that cannot be read stops the start.
 - Snapshots/restore stay in `herdr-agents-cli`.
 - Manager system conventions: `~/dotfiles/docs/managers.md`.

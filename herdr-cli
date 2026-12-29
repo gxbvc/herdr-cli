@@ -512,6 +512,23 @@ def strip_star(label):
 # plugin, pin-checked before every start), never the stock ~/.local/bin/rpi, which self-updates and has no guard.
 RPI_BIN = os.path.expanduser(os.environ.get("HERDR_CLI_RPI", "~/.local/libexec/rpi-guard/rpi-guarded"))
 RPI_SESSIONS = os.path.expanduser(os.environ.get("HERDR_CLI_RPI_SESSIONS", "~/.rpi/agent/sessions"))
+# A local file, outside this repo: {"AGENT NAME": {"VARIABLE": "~/path"}}. rpi of a listed name starts with these
+# variables (for example the path of a narrower key file), at every start. Only the text is passed on.
+START_ENV_FILE = os.path.expanduser("~/.config/herdr-cli/start-env.json")
+
+
+def start_env(name):
+    """["env", "K=V", ...] for a name listed in START_ENV_FILE, else []. A file that is there but wrong stops the
+    start: a listed tab must not start without its setting."""
+    try:
+        with open(START_ENV_FILE) as f:
+            table = json.load(f)
+        pairs = [f"{key}={os.path.expanduser(value)}" for key, value in table.get(name, {}).items()]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, AttributeError, TypeError) as error:
+        raise HerdrError(f"cannot use {START_ENV_FILE}: {error}", "START_ENV_BAD") from error
+    return ["env", *pairs] if pairs else []
 
 
 def _listdir(path):
@@ -714,13 +731,14 @@ def start_rpi_on_pane(name, pane_id, extra=None, wait_s=20):
     (idle/working/done) to herdr; once the pane shows agent rpi, name it so send-by-name, status and
     `tabs` work."""
     extra = list(extra or [])
+    env = start_env(name)
     if "--session-dir" not in extra:
         # rpi 0.21.1 stores sessions in <cwd>/.rpi/sessions, i.e. inside project repos. Keep them in one place,
         # per agent name, so `status` can find them (herdr does not report rpi sessions).
         session_dir = os.path.join(RPI_SESSIONS, name)
         os.makedirs(session_dir, mode=0o700, exist_ok=True)
         extra += ["--session-dir", session_dir]
-    herdr(["pane", "run", pane_id, shlex.join([RPI_BIN, *extra])], timeout=10)
+    herdr(["pane", "run", pane_id, shlex.join([*env, RPI_BIN, *extra])], timeout=10)
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
         row = next((a for a in agents() if a.get("pane_id") == pane_id), None)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import unittest
 import os
+import shlex
 import json
 from unittest.mock import patch, MagicMock
 import tempfile
@@ -737,6 +738,39 @@ class RpiStartTest(unittest.TestCase):
         self.assertIn(["agent", "rename", "w0:pY4", "lane1"], calls)
         self.assertNotIn("start", [c[1] for c in calls if c[0] == "agent"])
         self.assertEqual(out["kind"], "rpi")
+
+    def run_line(self, name, table):
+        """The line `start NAME` runs in the pane, with `table` (text, or None for no file) as the start-env file."""
+        calls = []
+        path = os.path.join(tempfile.mkdtemp(), "start-env.json")
+        if table is not None:
+            with open(path, "w") as f:
+                f.write(table)
+        with patch.object(MOD, "herdr", side_effect=self.fake_herdr(calls)), \
+             patch.object(MOD.time, "sleep", return_value=None), \
+             patch.object(MOD, "START_ENV_FILE", path), \
+             patch.object(MOD, "RPI_SESSIONS", tempfile.mkdtemp()):
+            MOD.start_rpi_on_pane(name, "w0:pY4")
+        return [c for c in calls if c[:2] == ["pane", "run"]][0][3]
+
+    TABLE = json.dumps({"gxbot": {"SOME_KEY_FILE": "~/keys/a b.key"}, "second-tab": {"SOME_KEY_FILE": "~/keys/a b.key"}})
+
+    def test_a_listed_name_starts_with_its_variables(self):
+        for name in ("gxbot", "second-tab"):
+            words = shlex.split(self.run_line(name, self.TABLE))
+            self.assertEqual(words[:2], ["env", "SOME_KEY_FILE=" + os.path.expanduser("~/keys/a b.key")])
+            self.assertTrue(words[2].endswith("rpi-guard/rpi-guarded"))
+
+    def test_other_names_and_no_file_start_as_before(self):
+        for name, table in (("gxbot-mgr", self.TABLE), ("gxbo", self.TABLE), ("lane1", self.TABLE), ("gxbot", None)):
+            line = self.run_line(name, table)
+            self.assertNotIn("SOME_KEY_FILE", line)
+            self.assertTrue(shlex.split(line)[0].endswith("rpi-guard/rpi-guarded"))
+
+    def test_a_broken_file_stops_the_start(self):
+        for table in ("{not json", json.dumps({"gxbot": "x"}), json.dumps({"gxbot": {"A": 1}})):
+            with self.assertRaises(MOD.HerdrError):
+                self.run_line("gxbot", table)
 
     def test_start_rpi_times_out_without_report(self):
         calls = []
