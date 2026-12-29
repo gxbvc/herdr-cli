@@ -1073,9 +1073,42 @@ def find_agent(target):
     return None
 
 
-def guard_agy_send(agent):
-    """Refuse a send or ask to an agy or grok tab from a tab that belongs to a client manager. Senders outside herdr
-    (no HERDR_TAB_ID or HERDR_WORKSPACE_ID) and every other target are untouched."""
+def config_text(name):
+    """The text of ~/.config/herdr-cli/NAME, or None."""
+    try:
+        with open(os.path.expanduser(f"~/.config/herdr-cli/{name}"), encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def open_agy_pair(sender, target):
+    """True when the owner opened exactly this pair: a line 'SENDER_TAB TARGET_TAB' in ~/.config/herdr-cli/agy-open-pairs.
+    Full tab ids only; one line opens one direction; # starts a comment. No file = nothing is open."""
+    lines = (config_text("agy-open-pairs") or "").splitlines()
+    return bool(sender and target) and [sender, target] in [line.split("#", 1)[0].split() for line in lines]
+
+
+def check_no_secret(text, kind):
+    """An open pair still sends no known secret value: the program named in ~/.config/herdr-cli/secret-check gets the text on
+    stdin (PROGRAM scrub --require-table) and must give it back unchanged. No program, an error or any change = refused."""
+    program = os.path.expanduser((config_text("secret-check") or "").strip())
+    why = "no secret check is set (~/.config/herdr-cli/secret-check)"
+    if program:
+        try:
+            done = subprocess.run([program, "scrub", "--require-table"], input=text.encode("utf-8"), capture_output=True, timeout=30)
+            if done.returncode == 0 and done.stdout.rstrip(b"\n") == text.encode("utf-8").rstrip(b"\n"):
+                return
+            why = "the text holds a known secret value" if done.returncode == 0 else f"the secret check failed (exit {done.returncode})"
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            why = f"the secret check did not run ({type(error).__name__})"
+    raise HerdrError(f"{kind} refused: {why}. Nothing was sent", block_code(kind))
+
+
+def guard_agy_send(agent, text=""):
+    """Refuse a send or ask to an agy or grok tab from a tab that belongs to a client manager, unless the owner opened exactly
+    this pair (open_agy_pair); then the text must pass the secret check. Senders outside herdr (no HERDR_TAB_ID or
+    HERDR_WORKSPACE_ID) and every other target are untouched."""
     if not agent or agent.get("agent") not in AGY_KINDS:
         return
     kind = agent["agent"]
@@ -1093,6 +1126,8 @@ def guard_agy_send(agent):
                          block_code(kind))
     mapped = ALIASES.get(str(label).strip().lower(), str(label).strip().lower())
     if mapped in {ALIASES.get(name, name) for name in scope["workspaces"]}:
+        if tab_id.split(":", 1)[0] == workspace_id and open_agy_pair(tab_id, agent.get("tab_id")):
+            return check_no_secret(text, kind)
         raise HerdrError(f"{kind} refused: a tab of client workspace {label} must not send to a tab running {kind}. {KIND_REASON[kind]}",
                          block_code(kind))
 
@@ -2454,7 +2489,7 @@ def cmd_send(args):
         raise HerdrError("prompt text is one character; refused to stop stray sends. Pass --allow-short if you "
                          "mean it (for example a 'y' answer)", "USAGE")
     agent = resolve_send_target(target)
-    guard_agy_send(agent)
+    guard_agy_send(agent, text)
     pane_id = agent["pane_id"]
     if not allow_shell:
         guard_shell_send(target, pane_id)
@@ -2534,7 +2569,7 @@ def cmd_ask(args):
                          "herdr-cli ask --help shows every flag", "USAGE")
     if not skip:
         text = sender_prefix(text) + text
-    guard_agy_send(find_agent(target))
+    guard_agy_send(find_agent(target), text)
     resolved = resolve_target(target)
     statuses = until or ["idle", "done", "blocked"]
     send_payload = herdr(prompt_argv(resolved, text, wait=True, timeout=timeout, until=statuses))

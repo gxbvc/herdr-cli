@@ -1235,6 +1235,50 @@ class AgyBlockTest(unittest.TestCase):
     def test_ask_to_agy_from_a_client_manager_refused(self):
         self.assertRefused(self.send_as, "wA", fn=MOD.cmd_ask)
 
+    # One pair opened by the owner (Christian, Dec 28, 2026)
+
+    def open_pair(self, *lines, check="cat"):
+        conf = self.tmp / ".config" / "herdr-cli"
+        conf.mkdir(parents=True, exist_ok=True)
+        (conf / "agy-open-pairs").write_text("\n".join(lines) + "\n")
+        if check:
+            program = self.tmp / "check"
+            program.write_text("#!/bin/sh\n[ \"$1 $2\" = \"scrub --require-table\" ] || exit 9\n" + check + "\n")
+            program.chmod(0o755)
+            (conf / "secret-check").write_text(f"{program}\n")
+
+    def sent_as(self, tab, target="gem", **kw):
+        calls = []
+        self.send_as(tab.split(":")[0], tab=tab, target=target, calls=calls, **kw)
+        return len([c for c in calls if c[:3] == ["agent", "prompt", self.AGY["pane_id"]]])
+
+    def test_an_open_pair_may_send_and_ask(self):
+        self.open_pair("# a comment", "wA:t1 w0:t3   # opened by the owner")
+        for target in ("gem", "w0:t3", "w0:p3"):
+            self.assertEqual(self.sent_as("wA:t1", target=target), 1)
+        calls = []
+        self.send_as("wA", tab="wA:t1", fn=MOD.cmd_ask, calls=calls)
+        self.assertEqual(len([c for c in calls if c[:2] == ["agent", "prompt"]]), 1)
+
+    def test_an_open_pair_opens_no_other_tab_and_no_other_client(self):
+        self.open_pair("wA:t1 w0:t3", "wA w0:t3", "wF:t9 w0:t4")
+        for tab in ("wA:t2", "wA:t11", "wF:t1", "wF:t9"):
+            self.assertRefused(self.send_as, tab.split(":")[0], tab=tab)
+        self.assertRefused(self.send_as, "wF", tab="wA:t1")   # a tab id of another workspace proves nothing
+        other = dict(self.AGY, name="gem2", tab_id="w0:t5", pane_id="w0:p5")
+        self.assertRefused(self.send_as, "wA", tab="wA:t1", target="gem2", agents=[self.AGY, other])
+
+    def test_an_open_pair_sends_no_known_secret(self):
+        for check, word in (("sed s/hello/MARK/", "known secret value"), ("exit 5", "exit 5"), (None, "no secret check")):
+            with self.subTest(check=check):
+                conf = self.tmp / ".config" / "herdr-cli" / "secret-check"
+                conf.unlink(missing_ok=True)
+                self.open_pair("wA:t1 w0:t3", check=check)
+                calls = []
+                for fn in (MOD.cmd_send, MOD.cmd_ask):
+                    self.assertIn(word, self.assertRefused(self.send_as, "wA", tab="wA:t1", fn=fn, calls=calls))
+                self.assertEqual([c for c in calls if c[:2] == ["agent", "prompt"]], [])
+
     def test_ask_to_agy_from_misc_reaches_herdr(self):
         calls = []
         self.send_as("wM", fn=MOD.cmd_ask, calls=calls)
